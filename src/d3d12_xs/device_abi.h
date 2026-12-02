@@ -1938,7 +1938,21 @@ uintptr_t WINAPI forward_slot(void* self, uintptr_t a1 = 0, uintptr_t a2 = 0, ui
     // 36=CreateFence/PC32），但**实测按 -4 转发会让设备在更早处被移除**（0x887a0005），
     // 而同号转发能推进到 game+0x247AF2D。两者矛盾，暂按同号（能跑通的状态），
     // 待逐槽用 call-site RVA + 参数断言确认后再改。见 docs/host-vtable-offset.md。
-    const std::size_t pc_index = N;
+    //
+    // 2026-12-02 更新：第三方静态解剖（docs/analysis-crosscheck.md）给出了完整命名表，
+    // 7=GetNodeCount/PC3、9=CreateCommandAllocator/PC5、15=IncrementSize/PC11、
+    // 17=CBV/PC13、18=SRV/PC14、20=RTV/PC16、21=DSV/PC17、24=CopyDescriptorsSimple/PC20、
+    // 25=AllocInfo/PC21、26=CustomHeapProperties/PC22、27=CommittedResource/PC23、
+    // 36=Fence/PC32、39=QueryHeap/PC35、41=Signature/PC37 —— 全部 +4，规则确认。
+    // 但早先"整体 -4"实测会让设备被移除，所以做成单变量开关，默认 0 保持基线。
+    static const int dev_delta = []() {
+        char b[16] = {0};
+        const DWORD n = GetEnvironmentVariableA("XBGTASIX_DEV_SLOT_DELTA", b, sizeof(b));
+        return n > 0 ? static_cast<int>(std::strtol(b, nullptr, 10)) : 0;
+    }();
+    const std::size_t pc_index =
+        dev_delta == 0 ? N
+                       : static_cast<std::size_t>(static_cast<long long>(N) + dev_delta);
     auto fn = reinterpret_cast<Fn>(pc_vtable[pc_index]);
     const uintptr_t ret = fn(proxy->pc, a1, a2, a3, a4, a5, a6, a7, a8, a9);
     // 实验记录（别再踩）：把命令分配器换成代理会让启动直接死在 236 行
@@ -2030,6 +2044,56 @@ inline void WINAPI create_uav(DeviceProxy* self, ID3D12Resource* r,
     log_view_handle("UAV", h, mapped);
     static_cast<ID3D12Device*>(self->pc)->CreateUnorderedAccessView(r, nullptr, d, mapped);
 }
+// ---------------------------------------------------------------------------
+// 按第三方解剖表补齐的标准槽（docs/analysis-crosscheck.md §1）：
+//   7  GetNodeCount          -> 桌面 3
+//   20 CreateRenderTargetView-> 桌面 16（句柄翻译）
+//   21 CreateDepthStencilView-> 桌面 17（句柄翻译）
+//   24 CopyDescriptorsSimple -> 桌面 20（两端句柄都要翻译）
+//   39 CreateQueryHeap       -> 桌面 35
+// 以前这些是"同号转发"，等于把 RTV 当 CopyDescriptorsSimple、把 DSV 当 AllocInfo 调，
+// 描述符写进错误位置、堆对象被当成资源——这是描述符体系对不上的直接原因之一。
+// ---------------------------------------------------------------------------
+inline UINT WINAPI get_node_count_x(DeviceProxy* self) {
+    return static_cast<ID3D12Device*>(self->pc)->GetNodeCount();
+}
+
+inline void WINAPI copy_descriptors_simple_x(DeviceProxy* self, UINT count,
+                                             D3D12_CPU_DESCRIPTOR_HANDLE dst,
+                                             D3D12_CPU_DESCRIPTOR_HANDLE src,
+                                             UINT heap_type) {
+    // 参数顺序取自调用点 0x4ECC87E（edx=1, r8=目标, r9=源, stack=类型）；
+    // 桌面签名是 CopyDescriptorsSimple(count, dst, src, type)。
+    const auto d = translate_cpu(dst);
+    const auto s = translate_cpu(src);
+    static int seen = 0;
+    if (seen++ < 8) {
+        xbgtasix::logf("[d3d12_xs] 槽24 CopyDescriptorsSimple count=%u dst=%p->%p src=%p->%p type=%u",
+                       count, reinterpret_cast<void*>(dst.ptr), reinterpret_cast<void*>(d.ptr),
+                       reinterpret_cast<void*>(src.ptr), reinterpret_cast<void*>(s.ptr), heap_type);
+    }
+    static_cast<ID3D12Device*>(self->pc)->CopyDescriptorsSimple(
+        count, d, s, static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap_type));
+}
+
+inline HRESULT WINAPI create_query_heap_x(DeviceProxy* self, const D3D12_QUERY_HEAP_DESC* desc,
+                                          const GUID* riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12QueryHeap* heap = nullptr;
+    const HRESULT hr = static_cast<ID3D12Device*>(self->pc)->CreateQueryHeap(
+        desc, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&heap));
+    if (FAILED(hr) || !heap) return hr;
+    *out = heap;
+    static int seen = 0;
+    if (seen++ < 4) {
+        xbgtasix::logf("[d3d12_xs] 槽39 CreateQueryHeap type=%d count=%u -> %p",
+                       desc ? static_cast<int>(desc->Type) : -1, desc ? desc->Count : 0,
+                       static_cast<void*>(heap));
+    }
+    return S_OK;
+}
+
 inline void WINAPI create_rtv(DeviceProxy* self, ID3D12Resource* r,
                               const D3D12_RENDER_TARGET_VIEW_DESC* d,
                               D3D12_CPU_DESCRIPTOR_HANDLE h) {
@@ -2125,6 +2189,17 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
                        static_cast<unsigned>(original_flags), static_cast<unsigned>(pc_desc.Flags));
     }
 
+    // 归一化：主机 desc 里带着桌面不认的字段（Layout 只有 0..3、mips/depth/samples 不能是 0），
+    // 实测槽 133 直接返回 E_INVALIDARG(0x80070057) 就是这些字段。与槽 25/127 用同一套规则。
+    if (static_cast<unsigned>(pc_desc.Layout) > 3u) {
+        pc_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+    if (pc_desc.MipLevels == 0) pc_desc.MipLevels = 1;
+    if (pc_desc.DepthOrArraySize == 0) pc_desc.DepthOrArraySize = 1;
+    if (pc_desc.SampleDesc.Count == 0) pc_desc.SampleDesc.Count = 1;
+    if (pc_desc.Width == 0) pc_desc.Width = 1;
+    if (pc_desc.Height == 0) pc_desc.Height = 1;
+
     // 1) 首选：把这片内存当成"已存在的堆"，在上面放资源（真正共享数据）
     ID3D12Device3* dev3 = nullptr;
     if (SUCCEEDED(pc->QueryInterface(IID_PPV_ARGS(&dev3))) && dev3) {
@@ -2142,6 +2217,30 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
             if (SUCCEEDED(hr)) {
                 dev3->Release();
                 return hr;
+            }
+            // 兜底：placed 失败就建 committed resource。数据不再与标题内存共享（会是一块
+            // 独立显存），但**初始化能继续往下走**——比让整个 System Init 挂掉要好。
+            {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                hp.CreationNodeMask = 1;
+                hp.VisibleNodeMask = 1;
+                ID3D12Resource* fallback = nullptr;
+                const HRESULT hr2 = pc->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &pc_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&fallback));
+                if (SUCCEEDED(hr2) && fallback) {
+                    static int fb = 0;
+                    if (fb++ < 8) {
+                        xbgtasix::logf("[d3d12_xs] 槽133 placed 失败(0x%08lx) -> 兜底 committed %p",
+                                       static_cast<unsigned long>(hr), static_cast<void*>(fallback));
+                    }
+                    *out = fallback;
+                    dev3->Release();
+                    return S_OK;
+                }
+                xbgtasix::logf("[d3d12_xs] 槽133 兜底也失败 hr=0x%08lx",
+                               static_cast<unsigned long>(hr2));
             }
         } else {
             xbgtasix::logf("[d3d12_xs] 槽133 OpenExistingHeapFromAddress 失败 hr=0x%08lx"
@@ -2549,6 +2648,8 @@ uintptr_t WINAPI forward_slot_strip_root(DeviceProxy* proxy, uintptr_t a1 = 0, u
 // 定义在下方（主机对象代理）；这里先声明，供槽 62 写回使使用。
 inline void* wrap_host_object(IUnknown* pc, const char* kind);
 
+inline ID3D12PipelineState* g_last_good_compute_pso = nullptr;
+
 inline std::uintptr_t WINAPI create_compute_pso_x(DeviceProxy* self, UINT64 a = 0, UINT64 b = 0,
                                                   UINT64 c = 0, UINT64 d = 0, UINT64 e = 0,
                                                   UINT64 f = 0, UINT64 g = 0, UINT64 h = 0,
@@ -2656,6 +2757,65 @@ inline std::uintptr_t WINAPI create_compute_pso_x(DeviceProxy* self, UINT64 a = 
         }
     }
 
+    // 诊断（XBGTASIX_DUMP_SHADERS=1）：把每个 compute shader 在**调用前**落盘。
+    // 进程是在 vkd3d 里被 Vulkan 致命错误直接退出(3)的，拿不到返回值，
+    // 所以"最后一个文件"就是让 vkCreateComputePipelines 失败的那个 shader。
+    {
+        const std::size_t dump_len =
+            desc ? static_cast<std::size_t>(desc->CS.BytecodeLength) : 0;
+        char db[8] = {0};
+        if (bytecode && dump_len && GetEnvironmentVariableA("XBGTASIX_DUMP_SHADERS", db, sizeof(db)) > 0 &&
+            db[0] == '1') {
+            char name[96];
+            std::snprintf(name, sizeof(name), "shaders_dump/pso_%03d_len%llu.dxil", seq,
+                          static_cast<unsigned long long>(dump_len));
+            CreateDirectoryA("shaders_dump", nullptr);
+            if (FILE* f = std::fopen(name, "wb")) {
+                std::fwrite(bytecode, 1, dump_len, f);
+                std::fclose(f);
+            }
+        }
+    }
+
+    // 实测（shaders_dump 落盘分析）：第 29 个被送进 compute PSO 的字节码里带 ISG1/OSG1
+    // —— 那是**图形管线**的输入/输出签名段，不是 compute shader。
+    // 把它交给 vkCreateComputePipelines 会让 vkd3d 在 Vulkan 层致命失败、直接 exit(3)。
+    // 这里做检测：带 ISG1/OSG1 的当成"不是 compute"，直接复用上一个成功 PSO，
+    // 让初始化继续（XBGTASIX_PSO_SKIP_GRAPHICS=1 才启用）。
+    if (bytecode && desc) {
+        char gb[8] = {0};
+        // 默认开启：这三条 shader 本来就是图形管线字节码（带 ISG1/OSG1），
+        // 交给 vkCreateComputePipelines 必然让 Vulkan 致命失败、vkd3d 直接 exit(3)——
+        // 这就是"短跑 2648 行"的根因。要关掉做对照：XBGTASIX_PSO_SKIP_GRAPHICS=0
+        static const bool skip_graphics = []() {
+            char b[8] = {0};
+            if (GetEnvironmentVariableA("XBGTASIX_PSO_SKIP_GRAPHICS", b, sizeof(b)) > 0 &&
+                b[0] == '0') {
+                return false;
+            }
+            return true;
+        }();
+        if (skip_graphics) {
+            const auto n = static_cast<std::size_t>(desc->CS.BytecodeLength);
+            bool has_sig = false;
+            for (std::size_t i = 0; i + 4 <= n && !has_sig; ++i) {
+                const auto* q = static_cast<const unsigned char*>(bytecode) + i;
+                has_sig = (q[0] == 'I' && q[1] == 'S' && q[2] == 'G' && q[3] == '1') ||
+                          (q[0] == 'O' && q[1] == 'S' && q[2] == 'G' && q[3] == '1');
+            }
+            if (has_sig && g_last_good_compute_pso) {
+                static int skipped = 0;
+                if (skipped++ < 8) {
+                    xbgtasix::logf("[d3d12_xs] 槽62 #%d 带 ISG1/OSG1（图形 shader）-> 复用上一个 PSO %p",
+                                   seq, static_cast<void*>(g_last_good_compute_pso));
+                }
+                g_last_good_compute_pso->AddRef();
+                if (e) *reinterpret_cast<void**>(e) = g_last_good_compute_pso;
+                return S_OK;
+            }
+        }
+    }
+
     ID3D12PipelineState* pso = nullptr;
     HRESULT hr = E_INVALIDARG;
     if (desc && riid) {
@@ -2725,6 +2885,7 @@ inline std::uintptr_t WINAPI create_compute_pso_x(DeviceProxy* self, UINT64 a = 
             auto* slot = reinterpret_cast<void**>(e);
             // 允许覆盖：签名已确证 e 是 ppPSO，同一个输出槽会被多次复用，
             // 之前要求"当前为空"才写，导致第 2 次以后拿到旧对象/空对象。
+            if (pso) g_last_good_compute_pso = pso;
             if (readable(slot, sizeof(void*))) {
                 void* before = *slot;
                 // 包一层 16 槽主机代理：桌面的 ID3D12PipelineState 只有 9 项 vtable，
@@ -3156,6 +3317,21 @@ Slot device_slot() {
     if constexpr (N == 108) return reinterpret_cast<Slot>(&get_allocation_info_x);
     // 根签名创建（主机槽号未定论：12 与 16 都挂上，剥离函数对非根签名数据是无操作）
     if constexpr (N == 12 || N == 16) return reinterpret_cast<Slot>(&forward_slot_strip_root<N>);
+    // 按解剖表补齐（见 docs/analysis-crosscheck.md）。做单变量开关：
+    // XBGTASIX_SLOT_FIX=1 才接管 7/20/21/24/39，默认关闭——否则分不清"短跑是环境还是改动"。
+    if constexpr (N == 7 || N == 20 || N == 21 || N == 24 || N == 39) {
+        static const bool slot_fix = []() {
+            char b[8] = {0};
+            return GetEnvironmentVariableA("XBGTASIX_SLOT_FIX", b, sizeof(b)) > 0 && b[0] == '1';
+        }();
+        if (slot_fix) {
+            if constexpr (N == 7) return reinterpret_cast<Slot>(&get_node_count_x);
+            if constexpr (N == 20) return reinterpret_cast<Slot>(&create_rtv);
+            if constexpr (N == 21) return reinterpret_cast<Slot>(&create_dsv);
+            if constexpr (N == 24) return reinterpret_cast<Slot>(&copy_descriptors_simple_x);
+            if constexpr (N == 39) return reinterpret_cast<Slot>(&create_query_heap_x);
+        }
+    }
     if constexpr (N == kCustomHeapPropertiesSlot)
         return reinterpret_cast<Slot>(&custom_heap_properties);
     if constexpr (N == kQueueOrOpenHeapSlot)
