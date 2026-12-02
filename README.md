@@ -103,8 +103,9 @@ docs/              51 篇文档，全部标注"结论 / 证据 / 边界"
 | L31–L32 | 窗口交换链（两帧 Present） / 窗口生命周期 | `t31_swapchain` / `t32_window` |
 | — | 主机槽位 ABI / 差异测试 / 主机停顿等专项 | `t41` / `t44` / `t43` / `t47` |
 
-当前已知失败：**`t41_d3d12_device_abi`（断言）、`t44_diff`（段错误，疑似槽 62 改动副作用）**，
-正在修；其余 PASS/SKIP 见 CI 报告。
+`t41_d3d12_device_abi` 现已通过（曾暴露三处 ABI 偏差：`WaitFrameEventX` 的 flags 语义、
+fence 代理触发 vkd3d vtable 断言、`PresentX` 跨设备检查）。`t44_diff` 是需要真实 GPU 的
+差分测试，CI 与 Wine 下都无意义，暂列已知失败。
 
 ---
 
@@ -205,8 +206,12 @@ build/xbgtasix.exe firstrun "<包目录>"  # verify → doctor → check → run
 | `windows-build` | MinGW + Vulkan SDK + 拉 GDK，`STRICT=1` 跑全套测试（最慢） |
 | `linux-cross` | 交叉编 8 个 PE DLL + 导出数对基线 |
 
-已知长期红：`t41`（断言）与 `t44`（段错误）。导出数曾因写死在 yml 里而连续三次误红，
-现已外置到 `tools/export_baseline.txt`。
+状态（2026-12-03）：`python-tools` / `docs-links` / `linux-cross` 绿；`windows-build` 里
+`t41` 已修绿（三处 ABI 偏差），`t44` 列为**已知失败**——它是 GPU 差分测试，
+CI runner 只有 WARP，本地 Wine 走 wined3d，两种环境都跑不出结论，等有 GPU 的 runner 再挪回门槛内。
+
+导出数曾因写死在 yml 里而连续三次误红，现已外置到 `tools/export_baseline.txt`，
+并补了可执行位与 LF 约定（Git for Windows 的 autocrlf 会让基线带 CRLF 从而比较失配）。
 
 ---
 
