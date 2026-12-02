@@ -100,6 +100,13 @@ run_one() {
     fi
   fi
   printf "%-4s %-22s %-5s %6sms  %s\n" "$id" "$1" "$verdict" "$ms" "${key:-（无断言输出）}"
+  # FAIL 时把被测程序的输出尾部打到 stderr：以前真错误被整段吞掉，
+  # CI 上只看到一个 FAIL，根本不知道哪条断言挂了。
+  if [ "$verdict" = "FAIL" ]; then
+    echo "----- $id ($1) rc=$rc 输出尾部 -----" >&2
+    printf '%s\n' "$out" | tail -30 >&2
+    echo "----- 结束 $id -----" >&2
+  fi
   echo -e "$id\t$1\t$verdict\t$rc\t${ms}ms\t${key}" >> "$report"
 }
 

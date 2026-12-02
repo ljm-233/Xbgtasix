@@ -1,5 +1,10 @@
 name: ci
 
+concurrency:
+  # 同一分支/PR 上新的 push 直接取消旧运行：省 runner，也避免旧结果误导
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main]
@@ -156,45 +161,10 @@ jobs:
           CXX=x86_64-w64-mingw32-g++ GDK_INC=../gdk/include_clean \
             bash ./tools/build_linux_cross.sh
 
-      - name: 校验产物（导出数必须与 Windows 构建一致）
+      - name: 校验导出数（基线在 tools/export_baseline.txt）
+        shell: bash
         run: |
-          python - <<'PY'
-          import struct, sys
-
-          def exports(path):
-              d = open(path, "rb").read()
-              e = struct.unpack_from("<I", d, 0x3C)[0]
-              if d[e:e+4] != b"PE\0\0":
-                  return -1
-              nsec = struct.unpack_from("<H", d, e+6)[0]
-              optsz = struct.unpack_from("<H", d, e+20)[0]
-              opt = e + 24
-              plus = struct.unpack_from("<H", d, opt)[0] == 0x20B
-              dd = opt + (112 if plus else 96)
-              exp_rva = struct.unpack_from("<I", d, dd)[0]
-              sec = opt + optsz
-              def off(rva):
-                  for i in range(nsec):
-                      o = sec + i * 40
-                      vs, va, rs, ra = struct.unpack_from("<IIII", d, o + 8)
-                      if va <= rva < va + max(vs, rs):
-                          return ra + (rva - va)
-                  return None
-              eo = off(exp_rva)
-              if eo is None:
-                  return 0
-              return struct.unpack_from("<I", d, eo + 24)[0]
-
-          # 期望值 = 各 shim 的导出数（改了导出清单就要同步这里）
-          want = {"xgameruntime.dll": 461, "xmem.dll": 16, "d3d12_xs.dll": 20,
-                  "AcpHal.dll": 9, "xapu.dll": 5, "chad.dll": 5,
-                  "xg_xs.dll": 2, "XCRDAPI.dll": 1}
-          bad = 0
-          for name, expect in want.items():
-              got = exports("build/linux/" + name)
-              ok = got == expect
-              print(f"{name:20s} 导出 {got:4d}  期望 {expect:4d}  {'OK' if ok else 'MISMATCH'}")
-              if not ok:
-                  bad += 1
-          sys.exit(1 if bad else 0)
-          PY
+          # 期望值不再写死在本文件里：基线单独成文件，导出增减在 diff 里可见。
+          # 确属预期变更时：EXPORT_BASELINE_UPDATE=1 ./tools/check_exports.sh 并提交基线。
+          export PATH="/c/mingw64/bin:$PATH"
+          OBJDUMP="${OBJDUMP:-x86_64-w64-mingw32-objdump}" ./tools/check_exports.sh
