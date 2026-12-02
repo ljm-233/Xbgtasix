@@ -10,3 +10,10 @@
 *.txt text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
+
+# 脚本与基线必须保持 LF：CRLF 会让 shell 比较、awk 解析全部悄悄失配
+*.sh            text eol=lf
+*.inc           text eol=lf
+*.h             text eol=lf
+*.cpp           text eol=lf
+tools/export_baseline.txt  text eol=lf

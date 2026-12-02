@@ -24,6 +24,10 @@ count_exports() {   # $1=dll 路径；取 edata 里第一处 "Export Address Tab
 
 bad=0; new_base=""
 while IFS=$'\t' read -r name want; do
+  # Git for Windows 默认 core.autocrlf 会把基线文件换成 CRLF，
+  # 那样 want 末尾会多一个 \r（"465\r" != "465"）——在 Linux 上永远复现不了。
+  want=${want%$'\r'}
+  name=${name%$'\r'}
   case "$name" in ''|'#'*) continue ;; esac
   f="build/linux/$name"
   [ -f "$f" ] || { echo "缺少产物 $f" >&2; bad=1; continue; }
