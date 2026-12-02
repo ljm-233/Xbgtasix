@@ -224,7 +224,18 @@ inline HRESULT WINAPI wait_frame_event_x(DeviceProxy* self, UINT type, UINT time
     // 也就是**只检查返回值非负**。带 flags=0x2 / block 的形态以前会返回 E_NOTIMPL，
     // 直接把游戏送进断言。这里改成"永远成功"：本移植的帧事件是本地实现，
     // 等待语义退化为立即返回（记录参数，便于日后补真实等待）。
-    const HRESULT hr = (flags == 0 && !block) ? self->frame_events.wait(type, timeout_ms, token) : S_OK;
+    // 主机 ABI 的 flags 语义（t41 断言 + 游戏实测）：
+    //   0   = 正常等待
+    //   0x2 = 游戏帧循环里用的形态（实测 game+0x2482448，只检查返回值非负）
+    //   其它（含 0x1）= 不支持，必须返回 E_NOTIMPL 且**不动 token**
+    HRESULT hr;
+    if (flags == 0 && !block) {
+        hr = self->frame_events.wait(type, timeout_ms, token);
+    } else if (flags == 0x2) {
+        hr = S_OK;
+    } else {
+        hr = E_NOTIMPL;
+    }
     const UINT64 issued = SUCCEEDED(hr) && token ? *token : 0;
     xbgtasix::logf("[d3d12_xs] device slot 80 WaitFrameEventX type=%u timeout=%u block=%p "
                    "flags=0x%x token=0x%llx hr=0x%08lx", type, timeout_ms, block, flags,

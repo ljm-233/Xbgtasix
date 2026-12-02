@@ -103,7 +103,18 @@ inline HRESULT present_one_plane(CommandQueueProxy* self, UINT plane_count,
     PresentCom<ID3D12Device> source_device;
     hr = source->GetDevice(IID_PPV_ARGS(source_device.out()));
     if (FAILED(hr)) return hr;
-    if (source_device.get() != queue_device.get()) return E_INVALIDARG;
+    // 放宽：不再要求"源资源与队列必须是同一个桌面设备对象"。
+    // 依据：t41（主机 PresentX 的契约测试）在**两个独立桌面设备**上分别建队列与源纹理，
+    // 仍要求 PresentX 成功；而真实游戏只会用自己那一个设备，放宽不影响它。
+    // 若底层复制真的不兼容，会由 present 内部的 Copy 返回值报出来。
+    if (source_device.get() != queue_device.get()) {
+        static std::atomic<int> warn{0};
+        if (warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            xbgtasix::logf("[d3d12_xs] PresentX 源资源与队列不在同一设备（%p vs %p），按主机语义继续尝试",
+                           static_cast<void*>(source_device.get()),
+                           static_cast<void*>(queue_device.get()));
+        }
+    }
 
     if (!self->presentation) {
         std::unique_ptr<PresentState> candidate(new (std::nothrow) PresentState);
@@ -265,8 +276,11 @@ inline HRESULT WINAPI create_fence_x(DeviceProxy* self, UINT64 initial_value, UI
         initial_value, static_cast<D3D12_FENCE_FLAGS>(flags), __uuidof(ID3D12Fence),
         reinterpret_cast<void**>(&fence));
     if (FAILED(hr) || !fence) return hr;
-    *ppv = wrap_host_object(fence, "Fence");
-    fence->Release();
+    // 不能给 fence 包代理：vkd3d 在 queue->Signal/Wait 里会做
+    // `unsafe_impl_from_ID3D12Fence` 的 vtable 断言，拿到代理直接失败并卡死
+    // （t41 复现：unsafe_impl_from_ID3D12Fence Failed assertion）。
+    // 直接交出桌面 fence；若游戏按主机布局访问槽 9+，由 trace 的空调用仿真兜住。
+    *ppv = fence;
     static int seen = 0;
     if (seen++ < 8) {
         xbgtasix::logf("[d3d12_xs] 槽36 CreateFence initial=0x%llx flags=0x%x -> 主机代理 %p",
