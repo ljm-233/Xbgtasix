@@ -3,38 +3,80 @@
 [![ci](https://github.com/ljm-233/Xbgtasix/actions/workflows/ci.yml/badge.svg)](https://github.com/ljm-233/Xbgtasix/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-面向 Xbox GDK 程序的 **Windows 兼容层**，加上配套的**资产格式研究**工具。
+面向 Xbox GDK 程序的 **Windows 兼容层**，加上配套的**资产格式研究**与**逆向工具**。
 自写代码、可断言的测试、带证据标注的结论文档。
 
 > 仓库内不含游戏文件、exe、解密密钥、微软 GDK 头文件，也不含破解或 DRM 绕过。
+> 所有实测结论都基于本地合法副本的调试运行，不构成对任何第三方的分发。
 
 ---
 
-## 当前进展（2026-11-24）
+## 当前进展（2026-12-03）
 
-**真实 Xbox Series 游戏 EXE 已在 Windows 上执行到资源归档读取阶段，但还没有游戏出画面或可游玩的记录。**
+**Wine 路线：真实游戏 EXE 稳定跑到 12485 行日志 / 约 13 秒，崩在 vkd3d 内部；还没有窗口、交换链、Present。**
 
-- **真实启动**：本地开发构建已通过早期的内存分配和 DirectStorage 工厂初始化。修正资源路径后，真实 EXE 已实际读取 `appdata0.rpf`、`common.rpf`、`levels.rpf` 等归档的开头；这不代表归档已完整加载，也不代表相关修复已合入 `main` 或通过 CI。
-- **图形验证**：独立测试已覆盖 D3D12 绘制、交换链 `Present` 和部分游戏资产渲染。这些不是由真实游戏 EXE 驱动的画面。
-- **下一个验收点**：从资源读取继续推进，确认真实 EXE 能用游戏自身的着色器创建图形管线并呈现第一帧。
+```
+日志        12485 行（稳定复现）
+退出码      0xC0000005
+崩溃点      d3d12core.dll+0xA5AF1   （clear_uav 路径上拿到空句柄）
+窗口 0 / 交换链 0 / Present 0 / ExecuteCommandLists 0
+```
+
+这一轮最有价值的一条修复：**"短跑"（2648 行、`exit(3)`）的根因找到了**——
+有 3 个带 `ISG1`/`OSG1` 的**图形管线**字节码被送进了 `CreateComputePipelineState`，
+`vkCreateComputePipelines` 在 Vulkan 层致命失败后 vkd3d 直接 `ExitProcess(3)`。
+现在槽 62 会识别图形签名并复用上一个有效 PSO，长跑恢复且**完全确定性**（连续 4 次同数）。
+证据链见 [docs/host-walls-2026-11-26.md](docs/host-walls-2026-11-26.md) 第 17 节。
+
+**Windows 路线**：独立测试已覆盖 D3D12 绘制、交换链 `Present`、真实资产渲染；
+真实 EXE 当年执行到资源归档读取阶段。这两条线共用同一套兼容 DLL。
+
+**下一个验收点**：让真实 EXE 走到窗口创建 + 交换链 + 连续 `Present`（能进菜单或第一帧）。
+当前卡点与逐条账见 [docs/NEXT-STEPS.md](docs/NEXT-STEPS.md)。
 
 ---
 
 ## 这个项目在解决什么
 
-目标是让 Xbox Series 的 x64 游戏 EXE 在 Windows 上运行。CPU 指令无需翻译，
-但它依赖桌面 Windows 不提供的 Xbox GDK 接口，包括 `xgameruntime.dll`、`xmem.dll` 和 `d3d12_xs.dll`。
+目标是让 Xbox Series 的 x64 游戏 EXE 在 Windows / Wine 上运行。CPU 指令无需翻译，
+但它依赖桌面不提供的 Xbox GDK 接口。
 
-项目不另写 PE 加载器：兼容 DLL 放在目标程序旁边，导入解析、重定位和 TLS 交给 Windows，
+项目不另写 PE 加载器：兼容 DLL 放在目标程序旁边，导入解析、重定位和 TLS 交给系统，
 由兼容层实现所需的主机接口，并把可映射的图形调用接到桌面 D3D12。
 机制细节与失败点见 [docs/how-it-runs.md](docs/how-it-runs.md)。
 
 ```
 目标游戏 exe
-   ├── xgameruntime.dll   GDK 运行时（任务、用户、存储等）
-   ├── xmem.dll           Xbox 内存分配与页语义
-   ├── d3d12_xs.dll       Xbox D3D12 入口与桌面 D3D12 对接
-   └── 其他主机兼容模块    包括 DirectStorage 接口
+   ├── xgameruntime.dll   GDK 运行时（任务队列 / 用户 / 存储 / 包管理 / 串流）
+   ├── xmem.dll           Xbox 内存分配与页语义（64 KB 页、物理页、工作集）
+   ├── d3d12_xs.dll       Xbox D3D12 入口，对接桌面 D3D12
+   ├── XCRDAPI.dll        主机 DirectStorage（IDStorageFactoryX 16 槽）
+   ├── xg_xs.dll / chad / xapu / AcpHal   主机图形与硬件辅助接口
+   └── XboxBvhBuilder.dll 等游戏侧模块    通过上面这些接口拿对象
+```
+
+一共 **8 个 shim**，全部交叉编译成 Windows PE DLL（`tools/build_linux_cross.sh`）。
+
+---
+
+## 仓库结构
+
+```
+src/
+  xgameruntime/    GDK 运行时（导入面 465 个导出，按子系统分文件）
+  xmem/            内存与页语义（93 条断言的 t3 覆盖）
+  d3d12_xs/        ★ 主机 D3D12 兼容层（本次重构重点）
+    device_abi.h     41 行外壳：include + 命名空间
+    abi/partNN.inc   按原顺序逐字搬移的实现（core / command_list / queue_device / dispatch / vtable）
+    abi/slot_table.inc   ★ 槽位单源表：一行一条槽位知识
+    abi/config.h      ★ 17 个 XBGTASIX_* 开关收敛成的 Config
+    diag/             ★ 诊断代码：slot_probe / list_ring / shader_dump
+  console_hw/      XCRDAPI / xg_xs / chad / xapu / AcpHal
+  host/            启动器 xbgtasix.exe（check / run / verify / doctor / firstrun）
+  fstrace/         文件 API 追踪与路径重写
+tools/             60+ 个脚本：构建、测试、逆向、取证、发布
+tests/             48 个测试目录（t0_hello … t47/t49 …），PE 可执行 + 断言
+docs/              51 篇文档，全部标注"结论 / 证据 / 边界"
 ```
 
 ---
@@ -47,288 +89,187 @@
 | L1 | XMem（64 KB 页语义，93 条断言） | `t3_xmem` |
 | L2–L3 | D3D12 设备 → root signature → PSO → draw | `t1_triangle` |
 | L4 | 纹理 + CBV + SRV + 深度 | `t2_textured` |
-| L5 | bindless：98 槽动态索引（六点采样） | `t4_bindless` |
+| L5 | bindless：98 槽动态索引 | `t4_bindless` |
 | L6 | mesh shader | `t5_mesh` |
 | L7 | 光追 DXR 1.1 | `t6_rt` |
-| L8 | 真实资产渲染（GTA6 载具/衣物） | `t8_model` |
-| L9 | 任务队列 + 模拟用户 | `t9_async` |
-| L10 | 端到端：真配置读 `TitleId=0x7952987A` | `t10_integration` |
-| L11 | 持久化本地存储（容量 2048 MB 来自配置） | `t11_storage` |
-| L12 | 拼图工具 | `t12_sheet` |
-| L13 | 显卡适配 / 能力断言（部分图形测试在核显下复测过：t1/t5/t6，其余未交叉验证） | `t13_caps` |
-| L14 | 显存预算（7.0 GB 账面 / 6.0 GB 实测） | `t14_vram` |
-| L15 | 预算变化通知 + 降级（实测每次 8~40 次通知，测试只断言 >0） | `t15_budget` |
-| L16 | **16/16 真实游戏侧 DLL 加载成功** | `t16` |
-| L17 | 通用异步（`XAsyncRun` / `GetResultSize` / `Cancel`） | `t17_async2` |
-| L18 | 包身份 + 挂载（坏包返回 `ERROR_NOT_FOUND`） | `t18_package` |
-| L19 | 存档目录 + 配额（1 MB 往返逐字节一致） | `t19_save` |
-| L20 | 队列 waiter / monitor / 引用计数 | `t20_taskqueue2` |
-| L21 | 用户本地语义 + 能力门 | `t21_user` |
-| L22 | UI 面板 + XPackage chunk | `t22_extras` |
-| L23 | XPackage 剩余（包类型 / features / 安装注册） | `t23_pkg2` |
-| L24 | XGameSave 容器式（27 个导出全实现） | `t24_save2` |
-| L25 | 系统 / 显示 / 线程（device id 稳定、超时抑制） | `t25_sys` |
-| L26 | 串流 / 捕获 / 网络（77 个导出） | `t26_stream` |
-| L27 | 复合任务队列 —— **XTaskQueue 家族桩清零** | `t27_composite` |
-| L28 | 语音合成（SAPI；本机无音频输出 → SKIP） | `t28_speech` |
-| L29 | 性能基准 | `t29_perf` |
-| L30 | **启动链路演练**（假游戏 + 启动器） | `t30_fakegame` |
-| L31 | 窗口交换链（flip-model 两帧 Present） | `t31_swapchain` |
-| L32 | 窗口生命周期 + CPU 并行 | `t32_window` |
+| L8 | 真实资产渲染 | `t8_model` |
+| L9–L10 | 任务队列 + 模拟用户 + 端到端配置 | `t9_async` / `t10_integration` |
+| L11–L12 | 持久化存储 / 拼图工具 | `t11_storage` / `t12_sheet` |
+| L13–L15 | 显卡适配 / 显存预算 / 预算降级 | `t13_caps` / `t14_vram` / `t15_budget` |
+| L16 | 16/16 真实游戏侧 DLL 加载成功 | `t16` |
+| L17–L23 | 异步 / 包身份 / 存档 / 队列 / 用户 / XPackage | `t17`…`t23` |
+| L24–L27 | XGameSave 容器 / 系统显示线程 / 串流捕获 / 复合队列 | `t24`…`t27` |
+| L28–L30 | 语音（本机无音频 → SKIP） / 性能 / 启动链路演练 | `t28`…`t30` |
+| L31–L32 | 窗口交换链（两帧 Present） / 窗口生命周期 | `t31_swapchain` / `t32_window` |
+| — | 主机槽位 ABI / 差异测试 / 主机停顿等专项 | `t41` / `t44` / `t43` / `t47` |
+
+当前已知失败：**`t41_d3d12_device_abi`（断言）、`t44_diff`（段错误，疑似槽 62 改动副作用）**，
+正在修；其余 PASS/SKIP 见 CI 报告。
 
 ---
 
 ## 快速开始
 
+### Windows
+
 ```bash
-./build.sh                 # MinGW-w64 + g++ + dxc：构建兼容 DLL、启动器和测试
-./tools/run_suite.sh       # 40 步测试一条命令，约 20 秒
+./build.sh                 # MinGW-w64 + g++ + dxc：兼容 DLL、启动器、测试
+./tools/run_suite.sh       # 全套测试一条命令，约 20 秒
 ./tools/ci_build.sh        # CI 同款：无 GDK 也能验 xmem 子集
 ```
 
 返回码约定：`0 = PASS`、`2 = SKIP`（本机不支持该能力）、其它 `FAIL`。
 同时写 `build/suite/report.txt`（TSV）。
 
-只跑子集：`./tools/run_suite.sh --only t27,t31`；强制核显：`XBGTASIX_ADAPTER=0 ./tools/run_suite.sh`。
-
-### 回归断言：DXIL 句柄的 kind 与组件类型
-
-victory 侧生成桌面对应 DXIL 时，`dx.op.annotateHandle` 的 kind 由访问指令决定，
-`props.1`（typed/texture 上是 `(组件数 << 8) | ComponentType`）由组件类型决定，
-**两者都必须进入句柄身份**（`victory-1k/crates/victory-shader/src/emit/lower.rs` 的 `handle()`）。
-
-```bash
-python3 tools/handle_kind_census.py comp <装着 .ll 的目录>   # 期望 0 命中
-```
-
-`comp` 归零是本项目的回归断言：**任何人动 `handle()` 或其调用点的 props，都要跑一次**。
-非零 = 同一个描述符被不同组件类型共用了一条句柄（声明 `4×F32` 却跑 `atomicOr` 就是这一条），
-vkd3d 会按 f32 建 view，SPIR-V 里就是 `OpAtomicOr %float`，NVIDIA 驱动直接崩。
-背景、真值对照与另外两类精度问题见 `docs/handle-kind-analysis.md`。
-
-对自己有权使用的本地游戏副本，先用启动器静态检查。`verify` 和 `check` 不启动游戏。
-`run` 和 `firstrun` 会运行目标程序，仅适合在隔离的测试环境中诊断，不是游玩入口。
-
-```bash
-build/xbgtasix.exe check    <exe>      # 静态核对导入面，不运行目标 EXE
-build/xbgtasix.exe run      <exe>      # 跑起来并按退出码分类（覆盖同名 DLL 前备份为 *.xbgtasix-backup）
-build/xbgtasix.exe verify   "<包目录>"  # 按 layout 清单核对完整性
-build/xbgtasix.exe doctor              # 环境自检
-build/xbgtasix.exe restore  "<包目录>"  # 撤销 run 的写入：有备份→还原，没备份→删掉我们放的
-build/xbgtasix.exe firstrun "<包目录>"  # verify → doctor → check → run 四步一次走完
-```
-
-流程见 [exe-day-checklist](docs/exe-day-checklist.md)。
-
----
-
-## 在 Linux / Wine 下运行
-
-项目原来只跑在 Windows 上；现在有一条经 Wine 的 Linux 路径。
-**当前实测：6868 ms、2577 行日志，停在 `game+0x247AF2D` —— 与真 Windows 当年那堵 64 MiB 墙是同一堵。**
-不是可玩状态；六堵墙的逐条账见 [docs/wine-host.md](docs/wine-host.md) 第 0.1 节。
-
-```bash
-python3 tools/host_probe.py --doctor     # 宿主是不是 Wine + 真实 GPU（读 /sys/class/drm，不信 DXGI）
-./tools/run_wine.sh                      # 跑包：配 dxvk/vkd3d-proton、建 g:/t: 盘符、带异常钩子
-python3 tools/probe_at.py 56EBA8 56EBBD  # 在游戏的某个 RVA 上装"眼睛"（本机 Wine 不投递硬件断点）
-```
-
-| 项 | 真 Windows | Linux + Wine（本机实测） |
-|---|---|---|
-| 图形栈 | 桌面 D3D12 | **必须**走 dxvk + vkd3d-proton（`run_wine.sh` 已配）；用 wine builtin 的 `dxgi`/`wined3d` 会在**导入阶段**就 `0xC0000135` |
-| 适配器信息 | 真卡 | 随环境变：给对栈时报真卡但不保证厂商号（实测把 NVIDIA 报成 `1002`），builtin 路径下报占位卡 —— **别只信 DXGI**，看 `doctor` 的 `真实 GPU` 行 |
-| 进度 | 到 `game+0x247AF2D`（64 MiB 断言） | 同样到 `game+0x247AF2D`（**6868 ms / 2577 行**） |
-| 盘符 | 平台挂载 | **不必再造盘符**：shim 在文件 API 转发前把 `G:\...` 换成真实目录（[path-rewrite](docs/path-rewrite.md)，默认开，`g:`/`t:` 符号链接移走也能到 0x247AF2D）。回退模式才需要 `$WINEPREFIX/dosdevices/` 符号链接（`XBGTASIX_PATH_REWRITE=0`） |
-| 宿主差异 | — | Wine 的 `GameInputCreate` 在没设 `SteamGameId` 时返回 `E_NOTIMPL`（`run_wine.sh` 已带）；Wine 不投递硬件断点（调试走 int3 探针） |
-| 主机检测 | — | `XBGTASIX_PLATFORM=windows\|wine` 可钉死；不设则探测 `ntdll!wine_get_version` |
-
-六堵墙（逐条"原因 / 怎么过的 / 耗时"见 docs 第 0.1 节）：
-`0x5A91C21` 缺四个内部导出 → `0x55DE020` QueryApiImpl 空对象 → `0x5925915` Wine GameInput →
-`0x2237178` 盘符假成功 → `0x55DEA79` 槽 3 返回值被当指针 → `0x247AF2D` 64 MiB 墙（真机同款）。
-**前五堵里两堵是我们自己的缺口、两堵是宿主差异，只有最后一堵是要建模的真问题。**
-
-两条可复用的宿主通则单独成文：[docs/wine-host-rules.md](docs/wine-host-rules.md)。
-
-编译：本机 mingw-w64 在 `~/toolchain-dl/mingw/usr/bin`（不在 PATH 里）：
+### Linux / Wine
 
 ```bash
 export PATH="$HOME/toolchain-dl/mingw/usr/bin:$PATH"
-CXX=x86_64-w64-mingw32-g++ GDK_INC=/path/to/gdk/include_clean ./tools/build_linux_cross.sh   # 8 个 shim
+CXX=x86_64-w64-mingw32-g++ GDK_INC=/path/to/gdk/include_clean \
+  ./tools/build_linux_cross.sh          # 8 个 shim -> build/linux/
+./tools/check_exports.sh                # 导出数对基线（tools/export_baseline.txt）
+
+XBGTASIX_PATCH_ASSERT=247AF2D,19F4F58 XBGTASIX_PSO62_RET=hr \
+  ./tools/run_wine.sh --dll-dir build/linux
 ```
 
-`build.sh` 需要 `dxc`（只用于 shader 测试），Linux 上跑不了整条；核心 DLL 不需要它。
-
----
-
-
-## 性能（本机实测）
-
-| 项目 | 实测 |
-|---|---|
-| 启动（含读配置） | 0.3 ms |
-| 解析全部 461 导出 | 0.06 ms |
-| 转发一次调用（额外开销） | ≈ 0（相对系统直调） |
-| `XMemAlloc`+`Free` 往返 | 1.62–1.72 µs（`VirtualAlloc` 的 1.54–1.76 倍） |
-| 队列提交 / 派发 | 0.028 µs / 0.019 µs |
-| 异步往返 | 51–83 µs |
-| ThreadPool | 2000 个回调全部执行（t32 断言），耗时见 t32 日志 |
-
-以上是 6 次运行的区间（隔离区引入后重测，见 t29）。
-
-修掉过一个真问题：异步往返原本 **15.6 ms**，因为 `XAsyncGetStatus(wait)` 用
-`Sleep(1)` 轮询，而 Windows 默认计时器精度就是 15.6 ms。改成条件变量后约 53 µs，
-**快约 290 倍**。
-
----
-
-## 研究发现
-
-| 文档 | 一句话结论 |
-|---|---|
-| [package-completeness](docs/package-completeness.md) | 早期样本的 104 项清单核对记录（该样本缺 EXE，不是当前启动状态） |
-| [encryption-map](docs/encryption-map.md) | `levels.rpf`（76 GB）**99% 明文**；稳定加密的只有目录表 |
-| [rpf9-findings](docs/rpf9-findings.md) | 目录表加密；载荷可雕刻，路径来自载荷内部 |
-| [shader-corpus](docs/shader-corpus.md) | 21,522 条 RDNA2 着色器：mesh 34.8%、光追 64 个、绑定槽 p99=98 |
-| [assets-inventory](docs/assets-inventory.md) | 333 载具 / 160 服装 / 57 GB TTPF 贴图 |
-| [gpu-adaptation](docs/gpu-adaptation.md) | 默认会选中核显的坑；t1/t5/t6 在核显下复测过 |
-| [gpu-memory](docs/gpu-memory.md) | 账面 7.0 GB / 实测 6.0 GB；224 GB 资产 → 必须流式加载 |
-| [smartscreen](docs/smartscreen.md) | 被 Defender 拦下时怎么办（解除锁定 / 本机自签名 / 从源码构建） |
-| [launcher](docs/launcher.md) | **xbgtasix.exe**：run / check / verify / doctor / restore / firstrun 六条命令与失败分类 |
-| [license-and-store](docs/license-and-store.md) | **XStore 为什么是桩**：78 个导出（77 桩 + 1 手写）返回什么、卡授权时看到什么、以及"不要伪造授权"的边界 |
-| [how-it-runs](docs/how-it-runs.md) | **机制**：为什么不需要 PE loader、依赖怎么被满足、五个检查点 |
-| [feasibility](docs/feasibility.md) | **可行性判定 + 性能实测**：已证 / 无法判定 / 不可行 三层 |
-| [graphics-pitfalls](docs/graphics-pitfalls.md) | **9 个"不报错只黑屏"的坑** |
-| [env-gotchas](docs/env-gotchas.md) | 7 个环境/工具链的坑（沙箱按进程放行、git TLS、mingw 头文件不一致…） |
-| [arch-linux](docs/arch-linux.md) | **Arch Linux**：交叉编译已通，运行时靠 Wine/Proton；mesh 与光追是未知数 |
-| [ui-references](docs/ui-references.md) | **现成方案调研**：Game Bar SDK / Theseus / recomp-ui / DirectComposition 覆盖窗，含许可对比 |
-| [ui-host](docs/ui-host.md) | **UI 两种模式**：立即完成 vs 交给宿主（挂起/回填链路） |
-| [rendering](docs/rendering.md) | **渲染**：主机没有交换链（Present 是队列方法 `PresentX`）；设备/队列 vtable 代理、root signature 主机标志、着色器与纹理平铺 |
-| [audio-video](docs/audio-video.md) | **音视频**：Bink 只依赖 xmem+XAudio2_9（无主机解码器）；缺 XAudio2_9 会在加载 Bink 时 0xC0000135 |
-| [input](docs/input.md) | **手柄**：XInput / GameInput 都是原生，只有"设备↔用户关联"需要兼容层 |
-| [audit-2026-11](docs/audit-2026-11.md) | 五路子代理的全项目审查记录（含未修项与优先级） |
-| [xmem-evidence](docs/xmem-evidence.md) | XMem 语义，每条标 `[事实]/[推断]/[自定]` |
-| [d3d12xs-evidence](docs/d3d12xs-evidence.md) | D3D12.x 与桌面 D3D12 的差异面 |
-| [report](docs/report.md) | 叙事版技术报告 |
-| [where-is-the-exe](docs/where-is-the-exe.md) | 早期样本的 PE 扫描记录 |
-| [exe-day-checklist](docs/exe-day-checklist.md) | EXE 的静态检查与启动诊断流程 |
-| [publish](docs/publish.md) | 发布与认证方式 |
-| [anyps5-notes](docs/anyps5-notes.md) | 同类项目 AnyPS5 的分层与教训 |
-| [leonida-crossref](docs/leonida-crossref.md) | **与 Leonida 的互补映射**：容器里只有 FSSM（无 DXIL）、可借的 ABI 事实、唯一的对接面 |
-| [host-stall](docs/host-stall.md) | **标题 30 秒自杀**：它的 hang check 把我们的驱动编译当成主线程卡死；记账 + Sleep thunk 让它的"> 2 s 就重数"规则生效 |
-| [gdk_api_surface](docs/gdk_api_surface.md) | 包内 16 个 DLL 的导入/导出面 |
-| [HANDOFF](docs/HANDOFF.md) | 交接摘要 |
-
-三个最有用的数字：
-
-- 包内 16 个 DLL 的 66 个导入模块里，**只有 3 个是主机专有**（`d3d12_xs` / `xmem` / `XAudio2_9`）
-- **34.8% 是 mesh shader**、**64 个 BVH64** —— PC 侧必须真有这些能力，不能降级
-- 绑定槽 **p99 = 98** —— bindless 设计
-
----
-
-## 仓库结构
-
-```
-Xbgtasix/
-  build.sh                     MinGW 构建（手写 + 生成桩 + GUID 数据 + dxc 编 shader）
-  include/xbgtasix/trace.h     日志 / 未实现策略（stop | log）
-  src/xgameruntime/            268 个手写实现（10 个 .cpp，按模块拆分）
-  src/xmem/                    XMem 内存分配、映射及页语义
-  src/d3d12_xs/                Xbox D3D12 入口、桌面转发与适配器选择
-  src/console_hw/              主机音频、存储、GPU 纹理等兼容模块
-  src/generated/               143 个桩（按返回类型给默认值）+ 50 个 GUID 数据
-  tests/t0…t42/                41 个测试目录（无 t7、t16），全部离屏可跑
-  tools/fetch_gdk.py           从 nuget.org 拉官方 GDK 包并解出头文件/导入库
-  tools/gen_stubs.py           .lib → 全量导出桩（返回类型从 GDK 头推断）
-  tools/gen_guids.py           _GUID_xxx → 真 GUID 数据符号
-  tools/forward_shim.py        DLL → 全量导出转发 .def
-  tools/analyze_exe.py         目标 exe 导入面 vs shim 导出面（纯 Python，补充；以 check 为准）
-  tools/launch.sh              放进 shim 环境跑起来 + 失败分类
-  tools/ci_build.sh            CI 同款构建+测试（分"需 GDK / 不需 GDK"两层）
-  tools/ci_watch.sh            短轮询 CI 状态（默认最多 240s，超时先干别的）
-  src/host/                    **xbgtasix.exe**：启动器（run/check/verify/doctor/restore/firstrun）+ PE 解析
-  tools/run_suite.sh           一条命令跑全套 + TSV 报告
-  tools/check_real_dlls.py     用真实游戏侧 DLL 验证导出面（静态 + 动态）
-  tools/selftest_tools.py      Python 工具自检（CI 门槛）
-  tools/check_docs.py          文档相对链接检查
-  tools/push_via_api.py        git TLS 不可用时用 API 重放提交历史
-  tools/match_texture.py       模型名 ↔ 贴图名 匹配
-  tools/handle_kind_census.py  DXIL 句柄 kind / 组件类型普查（gta6 | victory | slots | comp）
-  tools/packaging/             rpf9_probe / rpf_carve / encryption_survey / shader_stats
-                               / find_pe / pe_surface / verify_package
-  docs/                        28 份结论文档
-  .github/workflows/ci.yml     4 个 job
-```
-
-规模：**20,145 行**（C++ / HLSL），103 个提交，`.git` 7.2 MB。统计口径写清楚：
+跑前先做三件事（否则测出来的是环境噪声，不是代码进度）：
 
 ```bash
-git ls-files '*.cpp' '*.h' '*.hlsl' | wc -l     # 67 个受版本控制的文件
-for f in $(git ls-files '*.cpp' '*.h' '*.hlsl'); do git show HEAD:"$f"; done | wc -l   # 20,145
-#  ↑ 按 HEAD 已提交内容逐文件统计（含 src/generated/ 里 205 行生成代码）；
-#    工作区若正在改代码，直接 xargs wc -l 会更大，那不是已提交规模。
-du -sh .git                                     # 7.2 MB（块占用；du -sb = 3.6 MB 实际字节）
+ps -eo pid=,comm= | awk '$2 ~ /^game_scar/ {print $1}' | xargs -r kill -9
+ps -eo pid=,comm= | awk '$2 ~ /^wineserver/ {print $1}' | xargs -r kill -9
+rm -rf ~/.cache/vkd3d ~/.cache/mesa_shader_cache*
+free -m       # 可用 > 5 GB（游戏预留 24 GiB 虚拟空间并按页提交）
 ```
+
+### 启动器（Windows）
+
+```bash
+build/xbgtasix.exe check   <exe>       # 静态核对导入面，不运行目标 EXE
+build/xbgtasix.exe run     <exe>       # 跑起来并按退出码分类
+build/xbgtasix.exe verify  "<包目录>"   # 按 layout 清单核对完整性
+build/xbgtasix.exe doctor              # 环境自检
+build/xbgtasix.exe restore "<包目录>"   # 撤销 run 的写入
+build/xbgtasix.exe firstrun "<包目录>"  # verify → doctor → check → run
+```
+
+流程见 [docs/exe-day-checklist.md](docs/exe-day-checklist.md)。
 
 ---
 
-## 依赖
+## 调试开关（会改行为的都已标注）
 
-| 依赖 | 说明 |
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `XBGTASIX_PATCH_ASSERT=<RVA,...>` | 无 | 把指定 RVA 的 `int3` 打回 `nop`（断言探测） |
+| `XBGTASIX_PSO_SKIP_GRAPHICS` | **开** | 图形字节码不进 compute PSO（短跑根因修复）；`=0` 关闭做对照 |
+| `XBGTASIX_SLOT_FIX` | 关 | 接管解剖表确认的设备槽 7/20/21/24/39 |
+| `XBGTASIX_DUMP_SLOTS` | 关 | 启动时打印整张槽位表（重构前后 diff 用） |
+| `XBGTASIX_DUMP_SHADERS` | 关 | PSO / 根签名 blob 落盘，供离线分析 |
+| `XBGTASIX_SLOTPROBE` | 关 | 每个槽首次被调用时记一行 |
+| `XBGTASIX_EXIT_HOOK` | 关 | `ExitProcess` 调用栈（会引入额外崩溃，仅诊断） |
+| `XBGTASIX_DEV_SLOT_DELTA` / `LIST_SLOT_DELTA` | 0 | 槽位整体偏移的单变量实验 |
+| `XBGTASIX_PLATFORM` | 自动 | 钉死 `windows` / `wine` 主机探测 |
+
+全部开关的定义集中在 `src/d3d12_xs/abi/config.h`（17 个），其余子系统仍分散。
+
+---
+
+## 工具
+
+| 工具 | 用途 |
 |---|---|
-| MinGW-w64 | 默认 `D:/mingw64`，`CXX=` 可覆盖 |
-| Microsoft GDK 头 + 导入库 | **`python tools/fetch_gdk.py --out ../gdk`** 从 nuget.org 的官方 `Microsoft.GDK.Windows` 包自动取（版本 2610.0.9661）；或手工解到 `../gdk/include_clean/`；`GDK_INC=` 可覆盖 |
-| Vulkan SDK 的 `dxc.exe` | 默认 `C:/VulkanSDK/1.4.363.1/Bin/dxc.exe`，`DXC=` 可覆盖 |
-
-微软头/库**不入库**：`fetch_gdk.py` 从 nuget.org 取官方包并解出，仓库不转发微软二进制。
-（`tools/find_gdk.py` 可扫描本机已有的 GDK 安装。）
+| `tools/build_linux_cross.sh` | 交叉编译 8 个 shim（不需要 GDK 也能编出骨架） |
+| `tools/ci_build.sh` | CI 同款构建 + 全套测试；`STRICT=1` 缺 GDK 即失败 |
+| `tools/run_suite.sh` | 全套测试，`--only t27,t31` 跑子集，FAIL 时打印输出尾部 |
+| `tools/check_exports.sh` | 导出数对基线（`EXPORT_BASELINE_UPDATE=1` 更新） |
+| `tools/disasm_rva.py` | 按 RVA 反汇编，跨镜像基址换算 |
+| `tools/xref.py` | 调用者/被调用者定位（`.pdata` 全函数表） |
+| `tools/probe_at.py` | 在 RVA 上装 int3 探针（Wine 不投递硬件断点） |
+| `tools/host_probe.py` | 宿主自检：Wine? 真实 GPU?（读 `/sys/class/drm`） |
+| `tools/run_wine.sh` | 配 dxvk/vkd3d、盘符、异常钩子后跑包 |
+| `tools/handle_kind_census.py` | DXIL 句柄 kind 回归断言（`comp` 归零） |
+| `tools/selftest_tools.py` | Python 工具自检（CI 第一个 job） |
+| `tools/analyze_exe.py` / `analyze_pe.py` | EXE 解剖：节表、导入、`.pdata`、导出 |
 
 ---
 
 ## CI
 
-| job | 内容 | 条件 |
-|---|---|---|
-| `python-tools` | 合成样本自检 5 个 Python 工具 | 无依赖 |
-| `docs-links` | 检查 md 相对链接 | 无依赖 |
-| `linux-cross` | `ubuntu-latest` 上交叉编译三个 shim，校验导出数 461/4/18 |
-| `windows-build` | **从 NuGet 拉官方 GDK**（`tools/fetch_gdk.py`）→ `tools/ci_build.sh` 跑**完整构建 + 全套 40 步**；拉不到时 **job 直接失败**（`STRICT=1`），不再悄悄退化成"无 GDK 子集" | GDK 走微软自己的 nuget.org 源，仓库不转发微软二进制 |
+四个并行 job（`.github/workflows/ci.yml`）：
 
----
-
-## 限制与非目标
-
-| 做不到 | 原因 |
+| job | 内容 |
 |---|---|
-| 完整启动、出画面与游玩 | 真实 EXE 已能读取部分资源归档的开头，但尚未验证完整启动或由游戏驱动的首帧 |
-| RPF 目录与资产研究 | 工具只读取已有数据，不提供目录表解密或密钥 |
-| Xbox 图形兼容性 | 桌面 D3D12 测试通过不代表主机专有接口或游戏预编译着色器已能在真实启动链中正常工作 |
-| `XStore` 购买/授权 | 不伪造授权（设计决定，见 [license-and-store](docs/license-and-store.md)） |
-| 需要 XBL token 的功能 | token 由微软服务按用户签发，离线不可能 |
+| `python-tools` | `tools/selftest_tools.py`：Python 工具在合成样本上的自检 |
+| `docs-links` | 文档相对链接检查 |
+| `windows-build` | MinGW + Vulkan SDK + 拉 GDK，`STRICT=1` 跑全套测试（最慢） |
+| `linux-cross` | 交叉编 8 个 PE DLL + 导出数对基线 |
 
-**不做**：获取/破解 exe 或密钥、分发游戏资产、绕过授权。
-
----
-
-## 许可证
-
-[GPL-3.0](LICENSE)（`GPL-3.0-or-later`）。
-
-选用它的两个实际后果，先说清楚：
-
-- **对使用者**：可以自由使用、修改、再分发，但**分发时必须一并提供源码**并保留同样的许可。
-  个人本地使用、自己编译自己跑，不受限制。
-- **对本项目**：因为同是 GPL-3.0，**现在可以合法借鉴/移植其他 GPL-3.0 项目的代码**
-  （例如 Theseus/UIX、uLaunch、SwitchU 这些此前只能"看思路"的仓库）。
-  但**无许可**（默认保留一切权利）的项目仍然不能抄。
-
-许可范围仅限本仓库内容：游戏资产、微软 GDK 头/库、第三方工具都不在其中。
+已知长期红：`t41`（断言）与 `t44`（段错误）。导出数曾因写死在 yml 里而连续三次误红，
+现已外置到 `tools/export_baseline.txt`。
 
 ---
 
-## 法律
+## 重构现状（2026-12-03）
 
-本仓库只含自写代码、自写测试与观察结论。不含游戏文件、exe、密钥、微软头文件，
-也不含破解或 DRM 绕过。数据面工具只读取使用者本地已有的文件，用于格式研究与互操作。
-复现任何数据面结论都需要使用者自己的游戏副本。
+`d3d12_xs/device_abi.h` 原来是 3388 行单文件、42 条 `if constexpr` 槽位链、50 个散落开关。
+这一轮按"只搬不改"推进，每阶段单独提交、每阶段都验行为等价（长跑行数与崩点不变）：
+
+| 阶段 | 内容 | 提交 |
+|---|---|---|
+| P1 | 拆成 41 行外壳 + 5 个 `abi/partNN.inc`（逐字搬移） | `d5d545c` |
+| P2 | 槽位分派改单源表 `abi/slot_table.inc`（42 → 19 条 if 链） | `ef6ef82` |
+| P3 | 17 个开关收敛到 `abi/config.h` | `f339106` |
+| P4 | 诊断代码剥离到 `diag/` | `1ec772e` |
+| CI | 导出基线外置 + 失败可见 + 并发取消 | `e662c21` |
+
+细则与每阶段验收数据见 [docs/refactor-2026-12-03.md](docs/refactor-2026-12-03.md)。
+
+---
+
+## 在 Linux / Wine 下运行的宿主差异
+
+| 项 | 真 Windows | Linux + Wine |
+|---|---|---|
+| 图形栈 | 桌面 D3D12 | **必须**走 dxvk + vkd3d-proton；用 builtin 的 `dxgi`/`wined3d` 会在导入阶段 `0xC0000135` |
+| 适配器信息 | 真卡 | 随环境变，**别只信 DXGI**，看 `doctor` 的真实 GPU 行 |
+| 盘符 | 平台挂载 | 不必造盘符：shim 在文件 API 转发前把 `G:\…` 换成真实目录（`XBGTASIX_PATH_REWRITE=0` 回退） |
+| 调试 | 硬件断点 | **不投递硬件断点**，只能用 `int3` 探针 |
+| 主机检测 | — | `XBGTASIX_PLATFORM` 可钉死；默认探测 `ntdll!wine_get_version` |
+
+两条可复用的宿主通则：[docs/wine-host-rules.md](docs/wine-host-rules.md)；
+六堵墙的逐条账：[docs/wine-host.md](docs/wine-host.md)。
+
+---
+
+## 文档索引（51 篇，挑常用的）
+
+**入门**：[how-it-runs](docs/how-it-runs.md) · [status-and-roadmap](docs/status-and-roadmap.md) · [exe-day-checklist](docs/exe-day-checklist.md) · [NEXT-STEPS](docs/NEXT-STEPS.md)
+
+**Wine 路线**：[wine-host](docs/wine-host.md) · [wine-host-rules](docs/wine-host-rules.md) · [host-walls-2026-11-26](docs/host-walls-2026-11-26.md)（18 节，逐堵墙的证据）
+
+**D3D12 兼容层**：[host-vtable-offset](docs/host-vtable-offset.md) · [analysis-crosscheck](docs/analysis-crosscheck.md)（第三方解剖 vs 我方实测） · [d3d12xs-evidence](docs/d3d12xs-evidence.md) · [pso-matrix](docs/pso-matrix.md) · [transient-block-wall](docs/transient-block-wall.md)
+
+**内存与页语义**：[xmem-evidence](docs/xmem-evidence.md) · [gpu-memory](docs/gpu-memory.md)
+
+**着色器**：[rts0-analysis](docs/rts0-analysis.md) · [handle-kind-analysis](docs/handle-kind-analysis.md) · [shader-corpus](docs/shader-corpus.md) · [xbox-intrinsics](docs/xbox-intrinsics.md)
+
+**资产与格式**：[rpf9-findings](docs/rpf9-findings.md) · [encryption-map](docs/encryption-map.md) · [assets-inventory](docs/assets-inventory.md) · [package-completeness](docs/package-completeness.md)
+
+**重构**：[refactor-2026-12-03](docs/refactor-2026-12-03.md)
+
+---
+
+## 边界
+
+- 仓库**不含**游戏本体、`.rpf`/`.xvd` 内容、密钥、微软 GDK 头文件与导入库。
+- 测试用的模型/贴图/字体样本需自备（缺了就 SKIP，不会假绿）。
+- 结论分三档：**实测**（本机数据）、**推断**（有证据但未闭环）、**待验**；
+  文档里逐条标注，不把推断写成事实。
+- `run` / `firstrun` 会运行目标程序，仅适合隔离测试环境，不是游玩入口。
+
+---
+
+## 许可
+
+GPL-3.0-or-later，见 [LICENSE](LICENSE)。贡献约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
