@@ -78,7 +78,7 @@ run_one() {
                     skip_if_missing "$CFG" "缺少 MicrosoftGame.Config（XBGTASIX_CONFIG）" || return 0 ;;
     t12_sheet.exe)  skip_if_missing "$TTF" "缺少贴图样本目录（XBGTASIX_TTF）" || return 0 ;;
   esac
-  out=$(cd "$BIN" && timeout 300 "./$@" 2>&1); rc=$?
+  out=$(cd "$BIN" && timeout ${XBGTASIX_TEST_TIMEOUT:-120} "./$@" 2>&1); rc=$?
   local ms=$(( ($(date +%s%N) - t0) / 1000000 ))
   local key
   key=$(echo "$out" | grep -oE 'PASS[^"]{0,40}|[0-9]+ checks, [0-9]+ failures|failures=0 -> PASS|failures=0|smoke done with 0 failure[^"]{0,10}|非背景像素 [0-9.]+%|SKIP[^"]{0,30}' | tail -1)
@@ -119,7 +119,7 @@ run_known_fail() {
   want "$id" || return 0
   total=$((total + 1))
   local t0=$(date +%s%N) out rc
-  out=$(cd "$BIN" && timeout 300 "./$@" 2>&1); rc=$?
+  out=$(cd "$BIN" && timeout ${XBGTASIX_TEST_TIMEOUT:-120} "./$@" 2>&1); rc=$?
   local ms=$(( ($(date +%s%N) - t0) / 1000000 ))
   local key
   key=$(echo "$out" | grep -oE 'PASS[^"]{0,40}|FAIL[^"]{0,40}|failures=[0-9]+' | tail -1)
@@ -139,7 +139,7 @@ run_py() {
   want "$id" || return 0
   total=$((total + 1))
   local t0=$(date +%s%N) out rc
-  out=$(cd "$PWD" && timeout 300 python "$script" "$@" 2>&1); rc=$?
+  out=$(cd "$PWD" && timeout ${XBGTASIX_TEST_TIMEOUT:-120} python "$script" "$@" 2>&1); rc=$?
   local ms=$(( ($(date +%s%N) - t0) / 1000000 ))
   local key verdict
   key=$(echo "$out" | grep -oE 'PASS（无缺失）|加载成功 [0-9]+ / 失败 [0-9]+|自测: [0-9]+ 个用例，失败 [0-9]+ 个 -> (PASS|FAIL)|检查 [0-9]+ 个文件，违规 [0-9]+ 个 -> (PASS|FAIL)|FAIL[^"]{0,30}' | tail -1)
