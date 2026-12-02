@@ -29,6 +29,7 @@
 #include "root_sig.h"   // 消费端根签名剥离（blob 里的主机位）
 #include "frame_events.h"
 #include "present_x.h"
+#include "abi/config.h"   // P3：开关集中定义（必须在命名空间外）
 
 namespace xbgtasix::d3d12 {
 

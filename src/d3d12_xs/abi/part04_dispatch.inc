@@ -19,10 +19,7 @@ Slot device_slot() {
     // `NtTerminateProcess exit_code 3`（**主动退出**，不是崩溃），且连续 6 次复现。
     // 所以先用环境开关做单变量：默认关闭，XBGTASIX_CBV17=1 才启用。
     if constexpr (N == 17) {
-        static const bool on = []() {
-            char b[8] = {0};
-            return GetEnvironmentVariableA("XBGTASIX_CBV17", b, sizeof(b)) > 0 && b[0] == '1';
-        }();
+        static const bool on = cfg::get().cbv17;
         if (on) return reinterpret_cast<Slot>(&create_cbv);
     }
     // 实验记录（别重复踩）：按 docs/host-vtable-offset.md 把 15/20/21 接到
@@ -62,10 +59,7 @@ Slot device_slot() {
     // 按解剖表补齐（见 docs/analysis-crosscheck.md）。做单变量开关：
     // XBGTASIX_SLOT_FIX=1 才接管 7/20/21/24/39，默认关闭——否则分不清"短跑是环境还是改动"。
     if constexpr (N == 7 || N == 20 || N == 21 || N == 24 || N == 39) {
-        static const bool slot_fix = []() {
-            char b[8] = {0};
-            return GetEnvironmentVariableA("XBGTASIX_SLOT_FIX", b, sizeof(b)) > 0 && b[0] == '1';
-        }();
+        static const bool slot_fix = cfg::get().slot_fix;
         if (slot_fix) {
             if constexpr (N == 7) return reinterpret_cast<Slot>(&get_node_count_x);
             if constexpr (N == 20) return reinterpret_cast<Slot>(&create_rtv);
@@ -85,10 +79,7 @@ Slot device_slot() {
     // 槽 57 探针：实测返回"哑对象"后行数反而从 12716 掉到 12439，且仍崩在同一处，
     // 所以默认关闭。要用就 XBGTASIX_SLOT57=1（记录参数 + 给哑对象）。
     if constexpr (N == 57) {
-        static const bool on = []() {
-            char b[8] = {0};
-            return GetEnvironmentVariableA("XBGTASIX_SLOT57", b, sizeof(b)) > 0 && b[0] == '1';
-        }();
+        static const bool on = cfg::get().slot57;
         if (on) return reinterpret_cast<Slot>(&slot57_probe);
     }
     if constexpr (N >= 44) return reinterpret_cast<Slot>(&device_extension_stub_n<N>);
