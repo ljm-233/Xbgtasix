@@ -1,0 +1,424 @@
+
+// The Xbox command-list interface keeps the ordinary D3D12 list methods at
+// their observed positions and adds console methods after the desktop list.
+// The game reaches slots 131/132 immediately after creation; those methods are
+// state/setup hooks on the console and have no desktop equivalent. They are
+// deliberately harmless no-ops until their state semantics are established.
+struct CommandListProxy;
+
+struct ObservedCommandListDesc {
+    UINT type;
+    UINT unknown_04;
+    UINT node_mask;
+    UINT unknown_0c;
+};
+static_assert(sizeof(ObservedCommandListDesc) == 16);
+
+inline bool is_xbox_command_list_iid(REFIID iid) {
+    return iid == kObservedXboxCommandListIid || iid == kObservedXboxCommandList5Iid;
+}
+
+inline ULONG WINAPI list_add_ref(CommandListProxy* self);
+inline ULONG WINAPI list_release(CommandListProxy* self);
+inline HRESULT WINAPI list_query_interface(CommandListProxy* self, REFIID iid, void** out);
+inline HRESULT WINAPI list_close(CommandListProxy* self);
+inline HRESULT WINAPI list_reset(CommandListProxy* self, ID3D12CommandAllocator* allocator,
+                                 ID3D12PipelineState* initial_pso);
+inline void WINAPI list_slot_131(CommandListProxy* self, UINT reg, UINT value, UINT flags,
+                                 UINT64 address);
+inline void WINAPI list_slot_132(CommandListProxy* self, UINT value, UINT flags, UINT unused,
+                                 UINT64 address);
+
+// 命令列表的槽位转发：**不用裸汇编**。
+// 设备侧同样的写法被证明在 MinGW 下不可靠（t41 崩在 D3D12Core），
+// 这里也换成 C 透传。实测崩溃点 d3d12_xs+0x23EB4 就落在这类跳板里
+// （forward_list_this<189>）。
+// 边界：浮点参数会丢（命令列表方法没有）；超过 9 个参数丢尾部（D3D12 命令列表最多 8 个）。
+// PC 的 ID3D12GraphicsCommandList7 只有约 70 个方法；主机的命令列表 vtable 到 600+。
+// 把主机高位槽（>= 80）按同号转发 = 读越界后跳到垃圾地址（实测崩在 forward_list_slot<189>）。
+// 未建模的高位槽一律记一次并返回 S_OK（命令列表扩展方法多为 void 语义，返回 S_OK 最安全）。
+inline void logf_slot_once(std::size_t n, const char* what);
+inline bool slot_probe_on();
+
+template <std::size_t N>
+HRESULT WINAPI list_extension_stub(void* self, uintptr_t a1 = 0, uintptr_t a2 = 0,
+                                   uintptr_t a3 = 0, uintptr_t a4 = 0, uintptr_t a5 = 0) {
+    // 主机命令列表的真实方法落在高位槽（实测 131/132/139 都被调用过），
+    // 而桌面同号槽不存在 → 现在一律 S_OK 空操作，于是 vkd3d 那边的列表状态永远是空的，
+    // 后面它自己再被调用就拿着空状态崩。
+    // 要重建这张表，就得先把"槽号 + 调用方 RVA + 参数"采全：每个槽前 3 次都记。
+    static std::atomic<unsigned> per_slot[512] = {};
+    const unsigned idx = static_cast<unsigned>(N < 512 ? N : 511);
+    const unsigned count = per_slot[idx].fetch_add(1, std::memory_order_relaxed);
+    if (count < 3) {
+        const auto* caller = static_cast<const unsigned char*>(__builtin_return_address(0));
+        HMODULE mod = nullptr;
+        unsigned long long rva = reinterpret_cast<unsigned long long>(caller);
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(caller), &mod) && mod) {
+            rva = reinterpret_cast<unsigned long long>(caller) - reinterpret_cast<unsigned long long>(mod);
+        }
+        xbgtasix::logf("[d3d12_xs] 命令列表高位槽 %zu（第 %u 次）调用方=+0x%llX "
+                       "a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx -> S_OK(空操作)",
+                       N, count + 1, rva, static_cast<unsigned long long>(a1),
+                       static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
+                       static_cast<unsigned long long>(a4), static_cast<unsigned long long>(a5));
+    }
+    return S_OK;
+}
+
+// 每条命令列表最近用过的 16 个槽（环形）。Close 时打出来：
+// vkd3d 的 check_end_of_command_list_cleanup 会在 Close 里处理挂起的 clear/copy，
+// 那些操作是哪几个槽录进去的，看这个序列最直接。
+struct ListSlotRing {
+    unsigned short slot[16]{};
+    unsigned char head = 0;
+    unsigned char count = 0;
+    void push(unsigned short n) {
+        slot[head] = n;
+        head = static_cast<unsigned char>((head + 1) % 16);
+        if (count < 16) ++count;
+    }
+};
+
+struct ListRingEntry {
+    void* owner = nullptr;
+    ListSlotRing ring;
+};
+
+inline ListSlotRing* list_ring_for(void* owner) {
+    static ListRingEntry entries[8] = {};
+    if (!owner) return &entries[0].ring;
+    for (auto& e : entries) {
+        if (e.owner == owner) return &e.ring;
+    }
+    for (auto& e : entries) {
+        if (!e.owner) {
+            e.owner = owner;
+            return &e.ring;
+        }
+    }
+    return &entries[0].ring;   // 超过 8 条列表就复用第 0 条（只影响诊断）
+}
+
+inline void record_list_slot(void* owner, unsigned short n) { list_ring_for(owner)->push(n); }
+
+template <std::size_t N>
+uintptr_t WINAPI forward_list_slot(void* self, uintptr_t a1 = 0, uintptr_t a2 = 0,
+                                   uintptr_t a3 = 0, uintptr_t a4 = 0, uintptr_t a5 = 0,
+                                   uintptr_t a6 = 0, uintptr_t a7 = 0, uintptr_t a8 = 0,
+                                   uintptr_t a9 = 0) {
+    auto* proxy = static_cast<CommandListProxy*>(self);
+    using Fn = uintptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                             uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    if (slot_probe_on()) {
+        // 命令列表这边原来没有探针，"游戏到底用哪些槽"只能靠猜。
+        // 打开 XBGTASIX_SLOTPROBE=1 后，每个槽首次进过就记一行。
+        logf_slot_once(N, "命令列表");
+    }
+    // 常驻低噪声记录：每个槽前 2 次调用连同**调用方 RVA**一起记。
+    // 目的：vkd3d 内部崩溃时，能对着"崩溃前最后几次转发"判断是谁把坏参数带进去的。
+    {
+        static std::atomic<unsigned> per_slot[256] = {};
+        const unsigned idx = static_cast<unsigned>(N < 256 ? N : 255);
+        if (per_slot[idx].fetch_add(1, std::memory_order_relaxed) < 2) {
+            const auto* caller = static_cast<const unsigned char*>(__builtin_return_address(0));
+            HMODULE mod = nullptr;
+            unsigned long long rva = reinterpret_cast<unsigned long long>(caller);
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(caller), &mod) && mod) {
+                rva = reinterpret_cast<unsigned long long>(caller) -
+                      reinterpret_cast<unsigned long long>(mod);
+            }
+            xbgtasix::logf("[d3d12_xs] 命令列表转发 槽%zu 调用方=+0x%llX a1=0x%llx a2=0x%llx a3=0x%llx",
+                           N, rva, static_cast<unsigned long long>(a1),
+                           static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3));
+        }
+    }
+    record_list_slot(proxy, static_cast<unsigned short>(N));
+    const auto vt = *reinterpret_cast<void***>(static_cast<ID3D12CommandList*>(proxy->pc));
+    // 槽位偏移实验：设备那边有"主机槽 = 桌面槽 + 4"的疑点（见 docs/host-vtable-offset.md），
+    // 命令列表也可能不同号。这里用 XBGTASIX_LIST_SLOT_DELTA 做单变量对照，
+    // 默认 0（同号转发，当前能跑的状态）。
+    static const int delta = []() {
+        char b[16] = {0};
+        const DWORD n = GetEnvironmentVariableA("XBGTASIX_LIST_SLOT_DELTA", b, sizeof(b));
+        return n > 0 ? static_cast<int>(std::strtol(b, nullptr, 10)) : 0;
+    }();
+    const std::size_t idx = delta == 0 ? N : static_cast<std::size_t>(static_cast<long long>(N) + delta);
+    return reinterpret_cast<Fn>(vt[idx])(proxy->pc, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+struct CommandListProxy {
+    const Slot* vtable;
+    ID3D12GraphicsCommandList* pc;
+    std::atomic<ULONG> refs{1};
+};
+static_assert(offsetof(CommandListProxy, vtable) == 0 && offsetof(CommandListProxy, pc) == 8);
+
+inline ULONG WINAPI list_add_ref(CommandListProxy* self) {
+    return self->refs.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+inline ULONG WINAPI list_release(CommandListProxy* self) {
+    const ULONG refs = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (refs == 0) {
+        auto* pc = self->pc;
+        delete self;
+        pc->Release();
+    }
+    return refs;
+}
+
+inline HRESULT WINAPI list_query_interface(CommandListProxy* self, REFIID iid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (is_xbox_command_list_iid(iid) || iid == __uuidof(IUnknown) ||
+        iid == __uuidof(ID3D12Object) || iid == __uuidof(ID3D12DeviceChild) ||
+        iid == __uuidof(ID3D12CommandList) || iid == __uuidof(ID3D12GraphicsCommandList)) {
+        *out = self;
+        list_add_ref(self);
+        return S_OK;
+    }
+    void* native = nullptr;
+    const HRESULT hr = self->pc->QueryInterface(iid, &native);
+    if (SUCCEEDED(hr) && native) {
+        static_cast<IUnknown*>(native)->Release();
+        *out = self;
+        list_add_ref(self);
+        return S_OK;
+    }
+    return hr;
+}
+
+inline HRESULT WINAPI list_close(CommandListProxy* self) {
+    {
+        // vkd3d 在 Close 里跑 check_end_of_command_list_cleanup，会把挂起的 clear/copy
+        // 真正落到命令流；挂起操作是哪几个槽录进去的，看这个序列最直接。
+        static int budget = 40;
+        if (budget-- > 0 && list_ring_for(self)->count > 0) {
+            const ListSlotRing* r = list_ring_for(self);
+            char buf[160] = {0};
+            int off = 0;
+            for (unsigned i = 0; i < r->count && off < 140; ++i) {
+                const unsigned idx = (r->head + 16 - r->count + i) % 16;
+                off += std::snprintf(buf + off, sizeof(buf) - off, "%u ", r->slot[idx]);
+            }
+            xbgtasix::logf("[d3d12_xs] 命令列表 Close 前槽序列: %s", buf);
+        }
+    }
+    xbgtasix::logf("[d3d12_xs] Xbox command list Close");
+    return self->pc->Close();
+}
+
+inline HRESULT WINAPI list_reset(CommandListProxy* self, ID3D12CommandAllocator* allocator,
+                                 ID3D12PipelineState* initial_pso) {
+    xbgtasix::logf("[d3d12_xs] Xbox command list Reset allocator=%p pso=%p",
+                   static_cast<void*>(allocator), static_cast<void*>(initial_pso));
+    return self->pc->Reset(allocator, initial_pso);
+}
+
+inline void WINAPI list_set_descriptor_heaps(CommandListProxy* self, UINT count,
+                                              ID3D12DescriptorHeap* const* heaps) {
+    // D3D12 can bind at most one heap of each shader-visible heap type.
+    std::array<ID3D12DescriptorHeap*, 2> native{};
+    if (count > native.size() || (count != 0 && !heaps)) return;
+    for (UINT i = 0; i < count; ++i) native[i] = unwrap_descriptor_heap(heaps[i]);
+    self->pc->SetDescriptorHeaps(count, native.data());
+}
+
+inline void WINAPI list_slot_131(CommandListProxy*, UINT reg, UINT value, UINT flags,
+                                 UINT64 address) {
+    xbgtasix::logf("[d3d12_xs] Xbox command list slot 131 reg=0x%x value=0x%x flags=0x%x "
+                   "address=0x%llx (no desktop equivalent)", reg, value, flags,
+                   static_cast<unsigned long long>(address));
+}
+
+inline void WINAPI list_slot_132(CommandListProxy*, UINT value, UINT flags, UINT unused,
+                                 UINT64 address) {
+    xbgtasix::logf("[d3d12_xs] Xbox command list slot 132 value=0x%x flags=0x%x unused=0x%x "
+                   "address=0x%llx (no desktop equivalent)", value, flags, unused,
+                   static_cast<unsigned long long>(address));
+}
+
+// ---------------------------------------------------------------------------
+// 命令列表上"带描述符句柄"的槽（桌面 46..50）：游戏传的是**主机虚拟句柄**，
+// 必须先翻译成真实堆句柄，否则 vkd3d 按自己的堆解析会得到空指针。
+// 实测崩点：d3d12_command_list_clear_uav_builtin+0x611 `movb $0x1,0x127(%rbx)`，rbx=0。
+// 槽号来自生成的 vkd3d_d3d12.h：46 OMSetRenderTargets / 47 ClearDSV / 48 ClearRTV /
+// 49 ClearUAVUint / 50 ClearUAVFloat。
+// ---------------------------------------------------------------------------
+// 槽 15 = CopyBufferRegion。实测 vkd3d 内部崩在
+// `d3d12_command_list_CopyBufferRegion+0x64` 的 `mov 0x1a4(%rsi),%edx`（rsi=1），
+// 先把这个调用点的参数与调用方记下来：资源指针是桌面对象还是我们给的代理、
+// 偏移/大小的量级对不对，只有打出来才知道。
+inline void WINAPI list_copy_buffer_region(CommandListProxy* self, ID3D12Resource* dst,
+                                           UINT64 dst_offset, ID3D12Resource* src, UINT64 src_offset,
+                                           UINT64 num_bytes) {
+    static int seen = 0;
+    if (seen++ < 16) {
+        const auto* caller = static_cast<const unsigned char*>(__builtin_return_address(0));
+        HMODULE mod = nullptr;
+        unsigned long long rva = reinterpret_cast<unsigned long long>(caller);
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(caller), &mod) && mod) {
+            rva = reinterpret_cast<unsigned long long>(caller) - reinterpret_cast<unsigned long long>(mod);
+        }
+        xbgtasix::logf("[d3d12_xs] CopyBufferRegion 调用方=+0x%llX dst=%p dstOff=0x%llx src=%p "
+                       "srcOff=0x%llx bytes=0x%llx",
+                       rva, static_cast<void*>(dst), static_cast<unsigned long long>(dst_offset),
+                       static_cast<void*>(src), static_cast<unsigned long long>(src_offset),
+                       static_cast<unsigned long long>(num_bytes));
+        if (dst) log_object_vt("  ↳ dst 的 vtable", dst);
+        if (src) log_object_vt("  ↳ src 的 vtable", src);
+    }
+    static_cast<ID3D12GraphicsCommandList*>(self->pc)
+        ->CopyBufferRegion(dst, dst_offset, src, src_offset, num_bytes);
+}
+
+inline void WINAPI list_om_set_render_targets(CommandListProxy* self, UINT count,
+                                              const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+                                              BOOL single_handle,
+                                              const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+    D3D12_CPU_DESCRIPTOR_HANDLE local[8]{};
+    const UINT n = count < 8 ? count : 8;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv_t{};
+    for (UINT i = 0; i < n; ++i) local[i] = translate_cpu(rtvs[i]);
+    if (dsv) dsv_t = translate_cpu(*dsv);
+    static_cast<ID3D12GraphicsCommandList*>(self->pc)
+        ->OMSetRenderTargets(count, n ? local : nullptr, single_handle, dsv ? &dsv_t : nullptr);
+}
+
+inline void WINAPI list_clear_dsv(CommandListProxy* self, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                                  D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT num_rects,
+                                  const D3D12_RECT* rects) {
+    static_cast<ID3D12GraphicsCommandList*>(self->pc)
+        ->ClearDepthStencilView(translate_cpu(dsv), flags, depth, stencil, num_rects, rects);
+}
+
+inline void WINAPI list_clear_rtv(CommandListProxy* self, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                                  const FLOAT color[4], UINT num_rects, const D3D12_RECT* rects) {
+    static_cast<ID3D12GraphicsCommandList*>(self->pc)->ClearRenderTargetView(translate_cpu(rtv), color,
+                                                                           num_rects, rects);
+}
+
+inline void WINAPI list_clear_uav_uint(CommandListProxy* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource* res,
+                                       const UINT values[4], UINT num_rects, const D3D12_RECT* rects) {
+    D3D12_GPU_DESCRIPTOR_HANDLE g{};
+    g.ptr = translate_gpu(gpu.ptr);
+    // 防御：翻译不出真实句柄（游戏给的地址不在我们登记的 arena 里）时**不要**递给 vkd3d——
+    // 它会按自己的堆去解析，拿到 null 后在 clear_uav_builtin 里对 0 解引用（当前崩溃点）。
+    // 这种情况直接跳过这次 clear（内容本轮不清），并大声记日志，让下一堵墙露出来。
+    if (!g.ptr || !cpu.ptr || !res) {
+        static int skipped = 0;
+        if (skipped++ < 8) {
+            xbgtasix::logf("[d3d12_xs] ClearUAVUint 跳过：gpu=0x%llx->0x%llx cpu=%p res=%p（句柄不可翻译）",
+                           static_cast<unsigned long long>(gpu.ptr),
+                           static_cast<unsigned long long>(g.ptr), reinterpret_cast<void*>(cpu.ptr),
+                           static_cast<void*>(res));
+        }
+        return;
+    }
+    static int seen = 0;
+    if (seen++ < 8) {
+        xbgtasix::logf("[d3d12_xs] ClearUAVUint 句柄翻译 gpu=%p->%p cpu=%p->%p", reinterpret_cast<void*>(gpu.ptr),
+                       reinterpret_cast<void*>(g.ptr), reinterpret_cast<void*>(cpu.ptr),
+                       reinterpret_cast<void*>(translate_cpu(cpu).ptr));
+    }
+    static_cast<ID3D12GraphicsCommandList*>(self->pc)
+        ->ClearUnorderedAccessViewUint(g, translate_cpu(cpu), res, values, num_rects, rects);
+}
+
+inline void WINAPI list_clear_uav_float(CommandListProxy* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
+                                        D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource* res,
+                                        const FLOAT values[4], UINT num_rects, const D3D12_RECT* rects) {
+    D3D12_GPU_DESCRIPTOR_HANDLE g{};
+    g.ptr = translate_gpu(gpu.ptr);
+    static_cast<ID3D12GraphicsCommandList*>(self->pc)
+        ->ClearUnorderedAccessViewFloat(g, translate_cpu(cpu), res, values, num_rects, rects);
+}
+
+// 主机命令列表 146 = **ID3D12GraphicsCommandList7::Barrier（增强 barrier）**。
+// 出处：PORTING.md「当前使用的精确槽位」。以前这条落在"高位槽空操作"里，
+// 等于把引擎录进去的 global/texture/buffer barrier group 全部丢掉——
+// 资源状态永远不转换，之后 clear/copy 就会撞上空句柄。
+inline void WINAPI list_barrier7(CommandListProxy* self, UINT group_count,
+                                 const D3D12_BARRIER_GROUP* groups) {
+    static int seen = 0;
+    if (seen++ < 8) {
+        unsigned total = 0;
+        if (groups) {
+            for (UINT i = 0; i < group_count; ++i) {
+                total += groups[i].NumBarriers;
+            }
+        }
+        xbgtasix::logf("[d3d12_xs] 槽146 增强 Barrier 组=%u 条 barrier=%u groups=%p", group_count, total,
+                       static_cast<const void*>(groups));
+    }
+#if defined(__MINGW64_VERSION_MAJOR) || defined(__d3d12_h__)
+    auto* l7 = static_cast<ID3D12GraphicsCommandList7*>(self->pc);
+    l7->Barrier(group_count, groups);
+#else
+    (void)self;
+#endif
+}
+
+inline Slot command_list_slot(std::size_t n) {
+    if (n == 0) return reinterpret_cast<Slot>(&list_query_interface);
+    if (n == 1) return reinterpret_cast<Slot>(&list_add_ref);
+    if (n == 2) return reinterpret_cast<Slot>(&list_release);
+    if (n == 9) return reinterpret_cast<Slot>(&list_close);
+    if (n == 10) return reinterpret_cast<Slot>(&list_reset);
+    if (n == 28) return reinterpret_cast<Slot>(&list_set_descriptor_heaps);
+    if (n == 15) return reinterpret_cast<Slot>(&list_copy_buffer_region);
+    if (n == 46) return reinterpret_cast<Slot>(&list_om_set_render_targets);
+    if (n == 47) return reinterpret_cast<Slot>(&list_clear_dsv);
+    if (n == 48) return reinterpret_cast<Slot>(&list_clear_rtv);
+    if (n == 49) return reinterpret_cast<Slot>(&list_clear_uav_uint);
+    if (n == 50) return reinterpret_cast<Slot>(&list_clear_uav_float);
+    if (n == 146) return reinterpret_cast<Slot>(&list_barrier7);
+    if (n == 131) return reinterpret_cast<Slot>(&list_slot_131);
+    if (n == 132) return reinterpret_cast<Slot>(&list_slot_132);
+    return nullptr;
+}
+
+template <std::size_t... N>
+std::array<Slot, sizeof...(N)> make_command_list_vtable(std::index_sequence<N...>) {
+    // 高位槽不转发（PC vtable 没有），低位按 C 透传
+    std::array<Slot, sizeof...(N)> v{
+        ((N < 80) ? reinterpret_cast<Slot>(&forward_list_slot<N>)
+                  : reinterpret_cast<Slot>(&list_extension_stub<N>))...};
+    ((v[N] = command_list_slot(N) ? command_list_slot(N) : v[N]), ...);
+    return v;
+}
+
+inline const std::array<Slot, kCommandListSlots>& command_list_vtable() {
+    static const auto vtable = make_command_list_vtable(
+        std::make_index_sequence<kCommandListSlots>{});
+    return vtable;
+}
+
+inline void* wrap_command_list(ID3D12GraphicsCommandList* owned_pc_ref) {
+    auto* proxy = new (std::nothrow) CommandListProxy{command_list_vtable().data(), owned_pc_ref};
+    if (!proxy) owned_pc_ref->Release();
+    return proxy;
+}
+
+inline bool is_command_list_proxy(ID3D12CommandList* list) {
+    if (!list) return false;
+    const Slot* vtable = nullptr;
+    std::memcpy(&vtable, list, sizeof(vtable));
+    return vtable == command_list_vtable().data();
+}
+
+inline ID3D12CommandList* unwrap_command_list(ID3D12CommandList* list) {
+    if (!is_command_list_proxy(list)) return list;
+    auto* proxy = reinterpret_cast<CommandListProxy*>(list);
+    return static_cast<ID3D12CommandList*>(proxy->pc);
+}
+
+inline constexpr std::size_t kCommandQueueSlots = 64;
