@@ -451,6 +451,36 @@ inline void WINAPI list_barrier7(CommandListProxy* self, UINT group_count,
 #endif
 }
 
+// 主机 70..77 全是 XDK 专有方法，桌面同号是另一批 API：
+//   70 Write32BitValueBottomOfPipeX   / 桌面 InitializeMetaCommand
+//   71 Write64BitValueBottomOfPipeX   / 桌面 ExecuteMetaCommand
+//   72 Wait32BitValueX                / 桌面 BuildRaytracingAccelerationStructure
+//   73 Wait64BitValueX                / 桌面 EmitRaytracingAccelerationStructurePostbuildInfo
+//   74 SetPixelShaderDepthForceZOrderX/ 桌面 CopyRaytracingAccelerationStructure
+//   75 ExecuteIndirectBundleX         / 桌面 SetPipelineState1
+//   76 SetupOrderedAppendCounterX     / 桌面 DispatchRays
+//   77 WriteGDSX                      / 桌面 RSSetShadingRate
+// 同号转发会让"等一个值"变成"拷贝光线追踪加速结构"，实测每帧一条
+// `Invalid src address #7 for RTAS copy`。这里全部拦下：记录参数、不转桌面。
+// ponytail: 写/等语义暂时退化为 no-op（帧同步靠 fence），要真同步再补 GPU 侧写值。
+template <std::size_t N>
+inline void WINAPI list_xbox_only_stub(CommandListProxy* self, uintptr_t a1 = 0, uintptr_t a2 = 0,
+                                       uintptr_t a3 = 0, uintptr_t a4 = 0) {
+    static const char* const kName[] = {"Write32BitValueBottomOfPipeX", "Write64BitValueBottomOfPipeX",
+                                        "Wait32BitValueX", "Wait64BitValueX",
+                                        "SetPixelShaderDepthForceZOrderX", "ExecuteIndirectBundleX",
+                                        "SetupOrderedAppendCounterX", "WriteGDSX"};
+    static std::atomic<int> budget[8]{};
+    const int idx = static_cast<int>(N) - 70;
+    if (idx >= 0 && idx < 8 && budget[idx].fetch_add(1, std::memory_order_relaxed) < 4) {
+        xbgtasix::logf("[d3d12_xs] 槽%zu %s a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx -> 拦下不转桌面",
+                       N, kName[idx], static_cast<unsigned long long>(a1),
+                       static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
+                       static_cast<unsigned long long>(a4));
+    }
+    (void)self;
+}
+
 inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (n == 0) return reinterpret_cast<Slot>(&list_query_interface);
     if (n == 1) return reinterpret_cast<Slot>(&list_add_ref);
@@ -473,7 +503,17 @@ inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (n == 49) return reinterpret_cast<Slot>(&list_clear_uav_uint);
     if (n == 50) return reinterpret_cast<Slot>(&list_clear_uav_float);
     if (!xbox) return nullptr;
-    if (n == 70) return reinterpret_cast<Slot>(&list_set_depth_bounds);
+    // 官方表：69 = OMSetDepthBoundsX，70 = Write32BitValueBottomOfPipeX。
+    // 以前 70 接的是 depth bounds（差一格），顺手按表改正。
+    if (n == 69) return reinterpret_cast<Slot>(&list_set_depth_bounds);
+    if (n == 70) return reinterpret_cast<Slot>(&list_xbox_only_stub<70>);
+    if (n == 71) return reinterpret_cast<Slot>(&list_xbox_only_stub<71>);
+    if (n == 72) return reinterpret_cast<Slot>(&list_xbox_only_stub<72>);
+    if (n == 73) return reinterpret_cast<Slot>(&list_xbox_only_stub<73>);
+    if (n == 74) return reinterpret_cast<Slot>(&list_xbox_only_stub<74>);
+    if (n == 75) return reinterpret_cast<Slot>(&list_xbox_only_stub<75>);
+    if (n == 76) return reinterpret_cast<Slot>(&list_xbox_only_stub<76>);
+    if (n == 77) return reinterpret_cast<Slot>(&list_xbox_only_stub<77>);
     if (n == 139) return reinterpret_cast<Slot>(&list_reset_x);
     if (n == 146) return reinterpret_cast<Slot>(&list_barrier7);
     if (n == 131) return reinterpret_cast<Slot>(&list_slot_131);
