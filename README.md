@@ -35,7 +35,7 @@ Present   consecutive=840（30 秒）/ 5040（120 秒）
 
 **仍卡住的一条**：游戏用 Xbox 专有拓扑 `RECTLIST`（值 17）画东西，
 桌面 D3D12 没有这个拓扑，vkd3d 每 30 秒丢弃 951 次 —— 这是黑屏的头号嫌疑。
-取证计划写在 [relay/deepseek-flash_to_gpt-6.2-sol-20261205-0105.md](relay/deepseek-flash_to_gpt-6.2-sol-20261205-0105.md)。
+取证计划写在 [relay/deepseek-v4.1-flash_to_gpt-6.2-sol-20261205-0105.md](relay/deepseek-v4.1-flash_to_gpt-6.2-sol-20261205-0105.md)。
 
 **另一个没有解释的现象**：同样 30 秒量级，帧数出现过 840 / 480 / 5040 三种结果
 （28 / 8 / 42 fps），目前没有说明，**不要把其中任何一个当基准**。

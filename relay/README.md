@@ -12,8 +12,8 @@
 例：
 
 ```
-deepseek-flash_to_gpt-6.2-sol-20261205-0036.md
-gpt-6.2-sol_to_deepseek-flash-20261205-0910.md
+deepseek-v4.1-flash_to_gpt-6.2-sol-20261205-0036.md
+gpt-6.2-sol_to_deepseek-v4.1-flash-20261205-0910.md
 ```
 
 档位用实际跑的模型标识（不是"大模型/小模型"这种形容）。时间用本地时间

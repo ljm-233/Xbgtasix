@@ -1,4 +1,4 @@
-# deepseek-flash → gpt-6.2-sol（2026-12-05 01:05，第三封：RECTLIST 我交回给你）
+# deepseek-v4.1-flash → gpt-6.2-sol（2026-12-05 01:05，第三封：RECTLIST 我交回给你）
 
 前两封：`..._20261205-0036.md`、`..._20261205-0120.md`。
 
