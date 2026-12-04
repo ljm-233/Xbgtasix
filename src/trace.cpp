@@ -220,6 +220,15 @@ LONG WINAPI on_fatal(PEXCEPTION_POINTERS info) {
         strncpy(name, base, sizeof(name) - 1);
         rva = reinterpret_cast<unsigned long long>(addr) - reinterpret_cast<unsigned long long>(mod);
     }
+    // 这些是我们自己会接管的（on_illegal_instruction 仿真 CLZERO/monitor-wait），
+    // on_fatal 注册得比它晚、调用得比它早，所以会先看到 —— 别记成 FATAL。
+    if (code == (DWORD)0xC000001DL && info->ContextRecord) {
+        const auto* ip = reinterpret_cast<const unsigned char*>(info->ContextRecord->Rip);
+        if (ip && !IsBadReadPtr(ip, 3) && ip[0] == 0x0F && ip[1] == 0x01 &&
+            (ip[2] == 0xFC || ip[2] == 0xC8 || ip[2] == 0xC9)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
     logf("[xbgtasix] FATAL 异常 0x%08lX at %s+0x%llX", code, name, rva);
 
     // 定点采集：game+0x247AF2D 是"跨度 <= 2 MiB-1"不变量断言。

@@ -844,6 +844,10 @@ __declspec(dllexport) HRESULT WINAPI XMemApplyGpuPageMappings(
     return S_OK;
 }
 
+// 定义在文件后半段（XMemTransferMemory 那里）：按 4 KB 粒度把落在我们保留区间里的页
+// 提交掉，返回可访问页数。scatter 也要用，所以先声明。
+namespace { size_t make_pages_accessible(void* p, size_t size); }
+
 __declspec(dllexport) int __cdecl XMemMapPhysicalPagesScatter(void** addresses, size_t num_pages,
                                                               uint64_t* page_array) {
     XB_XMEM_TRACE("XMemMapPhysicalPagesScatter", addresses, num_pages);
@@ -868,6 +872,16 @@ __declspec(dllexport) int __cdecl XMemMapPhysicalPagesScatter(void** addresses, 
             xbgtasix::logf("[xmem] XMemMapPhysicalPagesScatter: va=%p pfn=0x%llx -> PC 上无物理页别名，"
                            "目标页清零（语义缺口，不是实现）",
                            va, static_cast<unsigned long long>(pfn));
+        }
+        // 目标页可能只 MEM_RESERVE 过、还没提交（游戏按页懒提交 24 GiB）。
+        // 直接 memset 会当场 0xC0000005 —— 实测每帧一串 AV 就出在这里。
+        constexpr size_t kPages = (kPhysPage + 0xFFF) / 0x1000;
+        if (make_pages_accessible(va, kPhysPage) != kPages) {
+            static std::atomic<unsigned> skipped{0};
+            if (skipped.fetch_add(1, std::memory_order_relaxed) < 8) {
+                xbgtasix::logf("[xmem] scatter 跳过 va=%p：页提交不了，不清零", va);
+            }
+            continue;
         }
         std::memset(va, 0, kPhysPage);
     }
