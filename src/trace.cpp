@@ -1194,6 +1194,56 @@ static LONG WINAPI on_null_call(PEXCEPTION_POINTERS info) {
         }
         logf("[xbgtasix] 空调用仿真：目标=0 调用方=+0x%llX 对象Rcx=%p Rdx=%p -> 当作返回 S_OK(0)",
              rva, reinterpret_cast<void*>(ctx->Rcx), reinterpret_cast<void*>(ctx->Rdx));
+
+        // 到底是"哪个对象的哪个槽是空的"——这是判断该补哪个接口的唯一线索。
+        // 只读：先确认 [rcx] 与 vtable 各条目所在页可读，再逐条解析归属模块；
+        // 解析不出模块就写裸地址，绝不写内存。
+        auto readable_qword = [](ULONG_PTR p, ULONG_PTR* out) -> bool {
+            MEMORY_BASIC_INFORMATION m{};
+            if (!p || VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof(m)) != sizeof(m)) return false;
+            if (m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+            const auto region_end = reinterpret_cast<ULONG_PTR>(m.BaseAddress) + m.RegionSize;
+            if (p + sizeof(ULONG_PTR) > region_end) return false;
+            *out = *reinterpret_cast<const ULONG_PTR*>(p);
+            return true;
+        };
+        auto where = [](ULONG_PTR addr, char* buf, size_t cap) {
+            HMODULE m = nullptr;
+            if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                           reinterpret_cast<LPCWSTR>(addr), &m) && m) {
+                char name[MAX_PATH] = {0};
+                GetModuleFileNameA(m, name, MAX_PATH);
+                const char* base = name;
+                for (const char* p = name; *p; ++p) {
+                    if (*p == '\\' || *p == '/') base = p + 1;
+                }
+                std::snprintf(buf, cap, "%s+0x%llX", base,
+                              static_cast<unsigned long long>(addr - reinterpret_cast<ULONG_PTR>(m)));
+                return;
+            }
+            std::snprintf(buf, cap, "%p", reinterpret_cast<void*>(addr));
+        };
+        ULONG_PTR vptr = 0;
+        if (readable_qword(ctx->Rcx, &vptr)) {
+            char v[128];
+            where(vptr, v, sizeof(v));
+            logf("[xbgtasix]   ↑ 对象 vtable=%s", v);
+            for (int i = 0; i < 16; ++i) {
+                ULONG_PTR fn = 0;
+                if (!readable_qword(vptr + static_cast<ULONG_PTR>(i) * 8, &fn)) break;
+                if (!fn) {
+                    logf("[xbgtasix]     vtable[%d] = 0  <-- 空槽", i);
+                    continue;
+                }
+                char w[128];
+                where(fn, w, sizeof(w));
+                logf("[xbgtasix]     vtable[%d] = %s", i, w);
+            }
+        } else {
+            logf("[xbgtasix]   ↑ 对象 %p 不可读，无法解析 vtable",
+                 reinterpret_cast<void*>(ctx->Rcx));
+        }
     }
 
     ctx->Rip = ret;      // 直接"返回"到调用之后
@@ -1202,12 +1252,53 @@ static LONG WINAPI on_null_call(PEXCEPTION_POINTERS info) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+struct MonitoredWord {
+    volatile ULONG64* address;
+    ULONG64 value;
+};
+
+static bool emulate_monitor_wait(CONTEXT* ctx, unsigned char opcode) {
+    // The title uses MONITORX/MWAITX to wait for an aligned fence value and
+    // rechecks it on every wake. A bounded host wait also permits spurious
+    // wakes if a writer does not call RtlWakeAddressAll.
+    static thread_local MonitoredWord monitor{};
+    if (opcode == 0xFA) {  // MONITORX
+        const auto address = static_cast<ULONG_PTR>(ctx->Rax);
+        if (!address || address % alignof(ULONG64) || static_cast<DWORD>(ctx->Rcx) ||
+            static_cast<DWORD>(ctx->Rdx) || IsBadReadPtr(reinterpret_cast<void*>(address), sizeof(ULONG64))) {
+            monitor = {};
+            return false;
+        }
+        monitor.address = reinterpret_cast<volatile ULONG64*>(address);
+        monitor.value = *monitor.address;
+        return true;
+    }
+
+    if (opcode != 0xFB || !monitor.address ||
+        (static_cast<DWORD>(ctx->Rcx) & ~DWORD{2}) != 0 || static_cast<DWORD>(ctx->Rax)) return false;
+
+    using Wait = NTSTATUS (NTAPI*)(volatile void*, const void*, SIZE_T, const LARGE_INTEGER*);
+    static const auto wait = reinterpret_cast<Wait>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlWaitOnAddress"));
+    LARGE_INTEGER slice{};
+    slice.QuadPart = -10000;  // Relative 1 ms upper-bound request, in 100 ns units.
+    if (wait) wait(monitor.address, &monitor.value, sizeof(ULONG64), &slice);
+    else Sleep(1);
+    monitor = {};
+    return true;
+}
+
 static LONG WINAPI on_illegal_instruction(PEXCEPTION_POINTERS info) {
     if (info->ExceptionRecord->ExceptionCode != (DWORD)0xC000001DL) return EXCEPTION_CONTINUE_SEARCH;
     auto* ctx = info->ContextRecord;
     const auto* rip = reinterpret_cast<const unsigned char*>(ctx->Rip);
     if (!rip || IsBadReadPtr(rip, 3)) return EXCEPTION_CONTINUE_SEARCH;
-    if (rip[0] != 0x0F || rip[1] != 0x01 || rip[2] != 0xFC) return EXCEPTION_CONTINUE_SEARCH;
+    if (rip[0] != 0x0F || rip[1] != 0x01) return EXCEPTION_CONTINUE_SEARCH;
+    if (rip[2] != 0xFC) {
+        if (!emulate_monitor_wait(ctx, rip[2])) return EXCEPTION_CONTINUE_SEARCH;
+        ctx->Rip += 3;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // CLZERO rax：清零 [rax & ~0x3F] 的 64 字节
     auto* line = reinterpret_cast<unsigned char*>(static_cast<uintptr_t>(ctx->Rax) & ~uintptr_t(0x3F));
     MEMORY_BASIC_INFORMATION mbi{};

@@ -21,12 +21,15 @@
 #include <utility>
 
 #include "xbgtasix/host_stall.h"
+#include "xbgtasix/page_mappings.h"
 #include "xbgtasix/trace.h"
 
 #include "descriptor_heap_abi.h"
 #include "root_sig.h"   // 消费端根签名剥离（blob 里的主机位）   // 句柄翻译表（描述符 CPU 句柄：arena 地址 <-> PC 堆地址）
 #include "descriptor_heap_abi.h"
 #include "root_sig.h"   // 消费端根签名剥离（blob 里的主机位）
+#include "fence_abi.h"
+#include "guest_buffer_aliases.h"
 #include "frame_events.h"
 #include "present_x.h"
 #include "abi/config.h"   // P3：开关集中定义（必须在命名空间外）

@@ -234,6 +234,9 @@ for m in AcpHal xapu chad xg_xs XCRDAPI; do
   # 而 xmem 的 IAT 钩子管不到别的 DLL，所以它的路径重写表也编进来（drives.cpp）。
   EXTRA=()
   [ "$m" = "XCRDAPI" ] && EXTRA=(src/fstrace/drives.cpp)
+  if [ "$m" = "xapu" ] && [ -n "${OPUS_DIR:-}" ]; then
+    EXTRA=(-DXBGTASIX_WITH_OPUS -I"$OPUS_DIR/include" "$OPUS_DIR/lib/libopus.a")
+  fi
   "$CXX" "${FLAGS[@]}" "${LDFLAGS_STATIC[@]}" -shared \
       "$SRC" src/trace.cpp "${EXTRA[@]}" \
       -o "$OUT/$m.dll" -Wl,--out-implib,"$OUT/lib$m.dll.a" || exit 1
@@ -561,6 +564,24 @@ echo "== t41_d3d12_device_abi.exe"
 echo "== t48_present.exe"
 "$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" -Isrc tests/t48_present/main.cpp src/trace.cpp \
     -ldxguid -ldxgi -ld3d12 -o "$OUT/t48_present.exe"
+
+echo "== t52_xs_rtv.exe"
+"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" -Isrc tests/t52_xs_rtv/main.cpp src/trace.cpp \
+    -ld3d12 -ldxgi -ldxguid -o "$OUT/t52_xs_rtv.exe"
+
+echo "== t53_acp_control.exe"
+"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t53_acp_control/main.cpp \
+    -L"$OUT" -lAcpHal -o "$OUT/t53_acp_control.exe"
+
+echo "== t55_guest_vertices.exe"
+"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" -Isrc tests/t55_guest_vertices/main.cpp src/trace.cpp \
+    -ld3d12 -ldxgi -ldxguid -ld3dcompiler -o "$OUT/t55_guest_vertices.exe"
+
+if [ -n "${OPUS_DIR:-}" ]; then
+  echo "== t54_xapu_opus.exe"
+  "$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" -I"$OPUS_DIR/include" tests/t54_xapu_opus/main.cpp \
+      -L"$OUT" -lxapu "$OPUS_DIR/lib/libopus.a" -o "$OUT/t54_xapu_opus.exe"
+fi
 
 echo "== t49_pso_warp.exe"
 "$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t49_pso_warp/main.cpp \

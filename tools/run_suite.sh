@@ -77,6 +77,7 @@ run_one() {
     t10_integration.exe|t11_storage.exe|t19_save.exe|t18_package.exe|t30_fakegame.exe)
                     skip_if_missing "$CFG" "缺少 MicrosoftGame.Config（XBGTASIX_CONFIG）" || return 0 ;;
     t12_sheet.exe)  skip_if_missing "$TTF" "缺少贴图样本目录（XBGTASIX_TTF）" || return 0 ;;
+    t54_xapu_opus.exe) skip_if_missing "$BIN/$1" "构建时未设置 OPUS_DIR" || return 0 ;;
   esac
   out=$(cd "$BIN" && timeout ${XBGTASIX_TEST_TIMEOUT:-120} "./$@" 2>&1); rc=$?
   local ms=$(( ($(date +%s%N) - t0) / 1000000 ))
@@ -209,6 +210,10 @@ run_one t46 t46_rootsig.exe
 run_known_fail t47 "WIP: 槽 62 已从取证桩升级为真实实现，t47 的桩契约断言待更新" t47_pso.exe
 run_one t48 t48_present.exe
 run_one t49 t49_pso_warp.exe
+run_one t52 t52_xs_rtv.exe
+run_one t53 t53_acp_control.exe
+run_one t54 t54_xapu_opus.exe
+run_one t55 t55_guest_vertices.exe
 # t44 是 GPU 差分测试：需要一块能跑 compute 的 D3D12 适配器。
 #   - CI 的 windows-latest 没有 GPU，只能拿到 WARP/Basic Render，实测在
 #     D3D12XboxCreateDevice 之后直接崩（rc=139，无断言输出）；

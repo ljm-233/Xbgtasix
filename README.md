@@ -122,6 +122,8 @@ fence 代理触发 vkd3d vtable 断言、`PresentX` 跨设备检查）。`t44_di
 返回码约定：`0 = PASS`、`2 = SKIP`（本机不支持该能力）、其它 `FAIL`。
 同时写 `build/suite/report.txt`（TSV）。
 
+游戏的 Opus 解码路径需要 x86-64 MinGW 编译的静态 libopus。构建 Windows 或 Linux 宿主产物时，将 `OPUS_DIR` 指向包含 `include/opus/opus.h` 和 `lib/libopus.a` 的安装目录。Windows 构建也会生成 `t54_xapu_opus.exe`，用非静音立体声验证解码。分发包含 libopus 的 DLL 时附带该版本的版权和许可文本。 [libopus 源码和许可来源](https://opus-codec.org/downloads/)
+
 ### Linux / Wine
 
 ```bash

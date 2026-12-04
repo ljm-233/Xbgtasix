@@ -70,6 +70,7 @@ struct DeviceProxy {
     int version;
     std::atomic<ULONG> refs{1};
     FrameEvents frame_events{};
+    GuestBufferAliases guest_buffers{};
 };
 static_assert(sizeof(void*) == 8 && offsetof(DeviceProxy, vtable) == 0 &&
               offsetof(DeviceProxy, pc) == 8);

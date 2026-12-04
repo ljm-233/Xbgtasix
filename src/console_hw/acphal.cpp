@@ -43,7 +43,7 @@
 //   按控制台每类的元素大小/对齐从堆 B 分配 6 组数组，并把 VA 与 APU 地址回填进
 //   游戏给的结构体（+0x18 起 6 个 u64 VA，+0x48 起 6 个 u32 APU 地址）。
 //   ——这部分同样是纯内存管理，不需要引擎；但它背后没有 SHAPE 引擎来服务这些上下文。
-// 【诚实失败】AcpHalCreate：返回 E_NOTIMPL（0x80004001），见函数处详细说明。
+// IAcpHal 的消息注册、队列和通知在 PC 端执行。SHAPE 渲染命令尚需音频后端。
 //
 // ============================ 其它硬性约束 ============================
 // · 用 __declspec(dllexport) 导出，**不用 .def**（build.sh 对这三个模块直接 -shared，
@@ -55,12 +55,16 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <vector>
 
+#include "xbgtasix/acp_abi.h"
 #include "xbgtasix/trace.h"
 
 namespace {
@@ -612,6 +616,134 @@ void log_heap_state(const char* why) {
 
 }  // namespace
 
+namespace xbgtasix::acp {
+
+struct Interface {
+    const Methods* methods;
+    std::mutex mutex;
+    std::deque<Message> messages;
+    std::chrono::steady_clock::time_point connected_at;
+    UINT capacity = 0;
+    UINT mask = 0;
+    UINT dropped = 0;
+    bool connected = false;
+};
+
+namespace {
+constexpr UINT kRegisterMessages = 2;
+constexpr UINT kUnregisterMessages = 3;
+constexpr UINT kCommandCompleted = 0x10;
+constexpr UINT kDisconnected = 0x80;
+constexpr UINT64 kFramesPerSecond = 48000 / 128;
+
+UINT64 elapsed_us(const Interface& self) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - self.connected_at).count();
+}
+
+void post_message(Interface& self, Message message) {
+    if (!(self.mask & message.kind)) return;
+    message.usec = static_cast<UINT>(elapsed_us(self));
+    message.dropped = self.dropped;
+    if (self.messages.size() < self.capacity) {
+        try {
+            self.messages.push_back(message);
+            self.dropped = 0;
+            return;
+        } catch (const std::bad_alloc&) {
+            // Like a full result queue, allocation pressure drops this message.
+        }
+    }
+    if (self.dropped != UINT32_MAX) ++self.dropped;
+}
+
+HRESULT WINAPI connect(Interface* self, UINT commands, UINT messages) {
+    if (!commands) return E_INVALIDARG;
+    std::lock_guard lock(self->mutex);
+    if (self->connected) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+    self->connected = true;
+    self->connected_at = std::chrono::steady_clock::now();
+    self->capacity = messages;
+    self->mask = 0;
+    self->dropped = 0;
+    self->messages.clear();
+    xbgtasix::logf("[acphal] IAcpHal Connect commands=%u messages=%u", commands, messages);
+    return S_OK;
+}
+
+HRESULT WINAPI disconnect(Interface* self) {
+    std::lock_guard lock(self->mutex);
+    if (!self->connected) return E_FAIL;
+    post_message(*self, Message{kDisconnected, 0, 0, {}});
+    self->connected = false;
+    return S_OK;
+}
+
+HRESULT WINAPI submit(Interface* self, UINT command, UINT64 id, UINT frame,
+                      const void* payload, UINT notification) {
+    static std::atomic<unsigned> calls{0};
+    const bool control = command == kRegisterMessages || command == kUnregisterMessages;
+    if (calls.fetch_add(1, std::memory_order_relaxed) < 24) {
+        xbgtasix::logf("[acphal] IAcpHal Submit command=0x%x id=0x%llx frame=0x%x payload=%p "
+                       "notification=0x%x%s", command, static_cast<unsigned long long>(id), frame,
+                       payload, notification, control ? "" : " -> E_NOTIMPL");
+    }
+    std::lock_guard lock(self->mutex);
+    if (!self->connected) return E_FAIL;
+    if (!control) return E_NOTIMPL;
+    if (!payload || notification % alignof(LONG)) return E_INVALIDARG;
+    const auto current_frame = static_cast<UINT>(elapsed_us(*self) * kFramesPerSecond / 1000000);
+    if (frame != UINT32_MAX && static_cast<std::int32_t>(frame - current_frame) > 0) return E_NOTIMPL;
+
+    const UINT mask = rd32(payload, 0);
+    std::unique_lock heap_lock(state_mutex(), std::defer_lock);
+    uintptr_t destination = 0;
+    if (notification) {
+        if (notification > UINT32_MAX - (sizeof(LONG) - 1)) return E_INVALIDARG;
+        heap_lock.lock();
+        destination = state_map_apu(state(), notification);
+        const auto end = state_map_apu(state(), notification + sizeof(LONG) - 1);
+        if (!destination || end != destination + sizeof(LONG) - 1) return E_INVALIDARG;
+    }
+
+    if (command == kRegisterMessages) self->mask |= mask;
+    else self->mask &= ~mask;
+    if (id) {
+        Message message{kCommandCompleted, 0, 0, {}};
+        wr32(message.data.data(), 0, command);
+        wr64(message.data.data(), 4, id);
+        wr32(message.data.data(), 12, current_frame);
+        post_message(*self, message);
+    }
+    if (destination) InterlockedExchange(reinterpret_cast<volatile LONG*>(destination), 1);
+    return S_OK;
+}
+
+bool WINAPI pop_message(Interface* self, Message* result) {
+    if (!result) return false;
+    std::lock_guard lock(self->mutex);
+    if (self->messages.empty()) return false;
+    std::memcpy(result, &self->messages.front(), sizeof(*result));
+    self->messages.pop_front();
+    return true;
+}
+
+UINT WINAPI message_count(Interface* self) {
+    std::lock_guard lock(self->mutex);
+    return static_cast<UINT>(self->messages.size());
+}
+
+void WINAPI release(Interface* self) {
+    delete self;
+}
+
+// The title calls slots 0 and 2 on startup, and 1 and 5 on shutdown.
+// The queue slots between Submit and Release match the reference ACP interface.
+const Methods kMethods{connect, disconnect, submit, pop_message, message_count, release};
+}  // namespace
+
+}  // namespace xbgtasix::acp
+
 // ============================================================================
 //                              导出的 9 个符号
 // ============================================================================
@@ -791,34 +923,17 @@ __declspec(dllexport) int32_t AcpHalReleaseShapeContexts() {
 // ============================== AcpHalCreate ==============================
 // 参考：audiorec.rs:410 / lib.rs:755-774。**1 个参数（out）**，旧桩写成 3 个。
 //
-// 这里**故意**返回 E_NOTIMPL，理由：
-//   参考实现的 AcpHalCreate 返回一个"控制台布局的 IAcpHal" = 12 槽 COM 风格 vtable
-//   （lib.rs:736-749，槽位顺序：Connect / Disconnect / SubmitCommands / PopMessage /
-//   GetNumMessages / Release / 未支持 x4 / MapDriverRegion / Destroy）。游戏会直接
-//   调用这些槽位里我们自己填的函数指针，而槽位顺序只能从主机 AcpHal.dll 的反汇编得到，
-//   我无法用你手上的这份 GTA6 构建验证它。填错一格的后果是"游戏把 A 当 B 调"：
-//   例如把 PopMessage（会往调用方指针写 28 字节消息）当成某个 setter 调用，
-//   就是直接踩坏游戏内存 —— 比返回失败糟得多，正是需求里说的"比返回失败更糟"那一类。
-//   此外这些槽位背后需要 SHAPE 引擎（XMA 解码 / SRC / DMA / flowgraph / fence），
-//   参考实现花了 shape.rs 728 行 + xma/sr 解码器来实现，本次不移植。
-//   因此这里诚实失败，让游戏走"没有音频硬件"的分支。
-//
-// 若以后要把这条路打通，顺序建议：
-//   1) 拿主机 AcpHal.dll 核对 12 个槽位的顺序与参数（尤其 SubmitCommands 的
-//      (kind, id:u64, frame, payload, fence) 与 PopMessage 的 28 字节消息布局）；
-//   2) 移植 shape.rs 的引擎；
-//   3) 再把 vtable 填进来（Release/Destroy 建议"只标记不真正 free"，避免 UAF）。
-__declspec(dllexport) int32_t AcpHalCreate(void** out) {
+__declspec(dllexport) int32_t WINAPI AcpHalCreate(void** out) {
     XBTRACE0("AcpHalCreate");
-    if (out) *out = nullptr;
     if (!out) return kE_INVALIDARG;
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 4) {
-        xbgtasix::logf("[acphal] AcpHalCreate -> E_NOTIMPL：没有 SHAPE 引擎（XMA/SRC/DMA/flowgraph），"
-                       "且 12 槽 IAcpHal vtable 的槽位顺序无法用本构建验证；给一个槽位可能错的对象"
-                       "会让游戏把我们的函数当别的成员调用。详见本文件 AcpHalCreate 处注释。");
+    *out = nullptr;
+    try {
+        using namespace xbgtasix::acp;
+        *out = new Interface{.methods = &kMethods};
+    } catch (const std::bad_alloc&) {
+        return kE_OUTOFMEMORY;
     }
-    return kE_NOTIMPL;
+    return kS_OK;
 }
 
 }  // extern "C"

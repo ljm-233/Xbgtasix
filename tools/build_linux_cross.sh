@@ -80,6 +80,9 @@ for m in AcpHal xapu chad xg_xs XCRDAPI; do
   # 而 xmem 的 IAT 钩子管不到别的 DLL —— 所以把路径重写表（drives.cpp）也编进它。
   EXTRA=()
   [ "$m" = "XCRDAPI" ] && EXTRA=(src/fstrace/drives.cpp)
+  if [ "$m" = "xapu" ] && [ -n "${OPUS_DIR:-}" ]; then
+    EXTRA=(-DXBGTASIX_WITH_OPUS -I"$OPUS_DIR/include" "$OPUS_DIR/lib/libopus.a")
+  fi
   "$CXX" "${FLAGS[@]}" -shared "$SRC" src/trace.cpp "${EXTRA[@]}" "$OUT/$m.def" \
       -o "$OUT/$m.dll" -Wl,--out-implib,"$OUT/lib$m.dll.a" || fail=1
 done

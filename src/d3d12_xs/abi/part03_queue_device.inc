@@ -12,11 +12,12 @@ struct CommandQueueProxy {
     std::atomic<ULONG> refs{1};
     std::mutex present_mutex{};
     std::unique_ptr<PresentState> presentation{};
+    std::mutex page_mapping_mutex{};
+    PresentCom<ID3D12Fence> page_mapping_fence{};
+    UINT64 page_mapping_value = 0;
 };
 static_assert(offsetof(CommandQueueProxy, vtable) == 0);
 
-// 队列槽 35：`FrameSubmissionQueue_Consume`（game+0x2481E90）会调它。
-// 桌面队列的方法只到 ~24，35 号越界 → 必须记录调用方与参数才能判断这到底是谁的方法。
 template <std::size_t N>
 uintptr_t WINAPI forward_queue_slot(CommandQueueProxy* self, uintptr_t a1 = 0, uintptr_t a2 = 0,
                                      uintptr_t a3 = 0, uintptr_t a4 = 0, uintptr_t a5 = 0,
@@ -79,17 +80,46 @@ inline void WINAPI queue_execute(CommandQueueProxy* self, UINT count,
     self->pc->ExecuteCommandLists(count, native_lists);
 }
 
+inline HRESULT WINAPI queue_signal_x(CommandQueueProxy* self, ID3D12Fence* fence, UINT64 value) {
+    // Desktop callers use slot 14. Xbox uses that slot for an 8-bit marker
+    // opcode, which the desktop queue does not interpret as a fence.
+    if (reinterpret_cast<UINT_PTR>(fence) <= UINT8_MAX) return E_INVALIDARG;
+    return self->pc->Signal(unwrap_fence(fence), value);
+}
+
+inline HRESULT WINAPI queue_wait_x(CommandQueueProxy* self, ID3D12Fence* fence, UINT64 value) {
+    // Slot 15 is the desktop Wait alias and the Xbox timing marker.
+    if (reinterpret_cast<UINT_PTR>(fence) <= UINT8_MAX) return E_INVALIDARG;
+    return self->pc->Wait(unwrap_fence(fence), value);
+}
+
+template <bool FullLayout>
 inline HRESULT present_one_plane(CommandQueueProxy* self, UINT plane_count,
                                  const void* planes, const void* params) {
-    if (params || plane_count > 1) return E_NOTIMPL;
+    if (plane_count > 1) return E_NOTIMPL;
+    UINT sync_interval = 1;
+    if (params) {
+        if constexpr (!FullLayout) {
+            return E_NOTIMPL;
+        } else {
+            PresentParameters present{};
+            std::memcpy(&present, params, sizeof(present));
+            constexpr UINT immediate = 1;
+            if (present.immediate_threshold != 0 || present.view_count > 1 ||
+                present.extension_count || (present.flags & ~immediate)) return E_NOTIMPL;
+            if (present.flags & immediate) sync_interval = 0;
+        }
+    }
     std::lock_guard lock(self->present_mutex);
     if (plane_count == 0) {
         self->presentation.reset();
         return S_OK;
     }
     if (!planes) return E_INVALIDARG;
-    PresentPlaneHeader plane{};
-    std::memcpy(&plane, planes, sizeof(plane));
+    PresentPlane input{};
+    if constexpr (FullLayout) std::memcpy(&input, planes, sizeof(input));
+    else std::memcpy(&input.header, planes, sizeof(input.header));
+    const auto& plane = input.header;
     if (plane.resource_count > 1) return E_NOTIMPL;
     if (plane.resource_count == 0 || !plane.resources || !*plane.resources) return E_INVALIDARG;
     if (self->pc->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_NOTIMPL;
@@ -97,6 +127,9 @@ inline HRESULT present_one_plane(CommandQueueProxy* self, UINT plane_count,
     auto* source = *plane.resources;
     const auto desc = source->GetDesc();
     if (!supported_present_texture(desc)) return E_NOTIMPL;
+    if constexpr (FullLayout) {
+        if (!is_full_surface(input, desc)) return E_NOTIMPL;
+    }
     PresentCom<ID3D12Device> queue_device;
     HRESULT hr = self->pc->GetDevice(IID_PPV_ARGS(queue_device.out()));
     if (FAILED(hr)) return hr;
@@ -123,9 +156,10 @@ inline HRESULT present_one_plane(CommandQueueProxy* self, UINT plane_count,
         if (FAILED(hr)) return hr;
         self->presentation = std::move(candidate);
     }
-    return self->presentation->present(self->pc, source, desc);
+    return self->presentation->present(self->pc, source, desc, sync_interval);
 }
 
+template <unsigned N>
 inline HRESULT WINAPI queue_present_x(CommandQueueProxy* self, UINT plane_count,
                                       const void* planes, const void* params) {
     // 先把"谁调的、原始参数"记下来，再进 present_one_plane ——
@@ -142,38 +176,65 @@ inline HRESULT WINAPI queue_present_x(CommandQueueProxy* self, UINT plane_count,
         }
         static std::atomic<int> budget{8};
         if (budget.fetch_sub(1) > 0) {
-            xbgtasix::logf("[d3d12_xs] 队列槽30 PresentX 调用方=+0x%llX planes=%u ptr=%p params=%p",
-                           rva, plane_count, planes, params);
+            xbgtasix::logf("[d3d12_xs] 队列槽%u PresentX 调用方=+0x%llX planes=%u ptr=%p params=%p",
+                           N, rva, plane_count, planes, params);
         }
     }
-    const HRESULT hr = present_one_plane(self, plane_count, planes, params);
+    const HRESULT hr = present_one_plane<N == 32>(self, plane_count, planes, params);
     static std::atomic<unsigned> calls{0};
     const unsigned call = calls.fetch_add(1, std::memory_order_relaxed);
-    if (call < 8)
-        xbgtasix::logf("[d3d12_xs] queue slot 30 PresentX planes=%u params=%p hr=0x%08lx",
-                       plane_count, params, static_cast<unsigned long>(hr));
+    if (call < 8 || hr != S_OK)
+        xbgtasix::logf("[d3d12_xs] queue slot %u PresentX planes=%u params=%p hr=0x%08lx",
+                       N, plane_count, params, static_cast<unsigned long>(hr));
     return hr;
 }
 
-inline uintptr_t WINAPI queue_slot35_probe(void* self, uintptr_t a1 = 0, uintptr_t a2 = 0,
-                                            uintptr_t a3 = 0, uintptr_t a4 = 0, uintptr_t a5 = 0) {
-    static int seen = 0;
-    if (seen++ < 8) {
-        const auto* caller = static_cast<const unsigned char*>(__builtin_return_address(0));
-        HMODULE mod = nullptr;
-        unsigned long long rva = reinterpret_cast<unsigned long long>(caller);
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(caller), &mod) && mod) {
-            rva = reinterpret_cast<unsigned long long>(caller) - reinterpret_cast<unsigned long long>(mod);
+inline void WINAPI queue_execute_x(CommandQueueProxy* self, UINT count,
+                                   ID3D12CommandList* const* lists, UINT64, UINT) {
+    // The Xbox token and buffer-chaining flags describe the title's frame
+    // pipeline and native command buffers. The desktop batch preserves list order.
+    queue_execute(self, count, lists);
+}
+
+inline HRESULT WINAPI queue_copy_page_mappings(CommandQueueProxy* self, UINT count,
+                                                const PageMappingBatch* batches, UINT64 pool,
+                                                UINT pool_pages, UINT flags) {
+    constexpr UINT no_hazard = 1;
+    if (!count) return S_OK;
+    if (!batches) return E_INVALIDARG;
+    if (flags & ~no_hazard) return E_NOTIMPL;
+    using Apply = HRESULT (WINAPI*)(UINT, const PageMappingBatch*, UINT64, UINT);
+    const auto xmem = GetModuleHandleW(L"xmem.dll");
+    const auto apply = xmem ? reinterpret_cast<Apply>(GetProcAddress(xmem, "XMemApplyGpuPageMappings"))
+                            : nullptr;
+    if (!apply) return E_NOTIMPL;
+
+    std::lock_guard lock(self->page_mapping_mutex);
+    if (!(flags & no_hazard)) {
+        // The Xbox operation is ordered with earlier work on this queue.
+        if (!self->page_mapping_fence.get()) {
+            PresentCom<ID3D12Device> device;
+            HRESULT hr = self->pc->GetDevice(IID_PPV_ARGS(device.out()));
+            if (FAILED(hr)) return hr;
+            hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(self->page_mapping_fence.out()));
+            if (FAILED(hr)) return hr;
         }
-        xbgtasix::logf("[d3d12_xs] 队列槽35 调用方=+0x%llX self=%p a1=0x%llx a2=0x%llx a3=0x%llx "
-                       "a4=0x%llx -> S_OK(探针)",
-                       rva, self, static_cast<unsigned long long>(a1),
-                       static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
-                       static_cast<unsigned long long>(a4));
+        const UINT64 value = ++self->page_mapping_value;
+        HRESULT hr = self->pc->Signal(self->page_mapping_fence.get(), value);
+        if (FAILED(hr)) return hr;
+        hr = self->page_mapping_fence->SetEventOnCompletion(value, nullptr);
+        if (FAILED(hr)) return hr;
+        if (self->page_mapping_fence->GetCompletedValue() == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
     }
-    return S_OK;
+    const HRESULT hr = apply(count, batches, pool, pool_pages);
+    static std::atomic<unsigned> calls{0};
+    if (calls.fetch_add(1, std::memory_order_relaxed) < 8 || FAILED(hr)) {
+        xbgtasix::logf("[d3d12_xs] queue slot 31 CopyPageMappingsBatchX count=%u pool=0x%llx "
+                       "pages=%u flags=0x%x hr=0x%08lx",
+                       count, static_cast<unsigned long long>(pool), pool_pages, flags,
+                       static_cast<unsigned long>(hr));
+    }
+    return hr;
 }
 
 inline Slot command_queue_slot(std::size_t n) {
@@ -181,11 +242,15 @@ inline Slot command_queue_slot(std::size_t n) {
     if (n == 1) return reinterpret_cast<Slot>(&queue_add_ref);
     if (n == 2) return reinterpret_cast<Slot>(&queue_release);
     if (n == 10) return reinterpret_cast<Slot>(&queue_execute);
-    if (n == 30) return reinterpret_cast<Slot>(&queue_present_x);
-    if (n == 35) {
-        // 实测：FrameSubmissionQueue_Consume 对某个对象调 35 号槽；先记一次现场。
-        return reinterpret_cast<Slot>(&queue_slot35_probe);
-    }
+    // Xbox inserts two marker methods before Signal. Desktop slot 16 writes a
+    // timestamp frequency through its second argument, which here is a fence.
+    if (n == 14 || n == 16) return reinterpret_cast<Slot>(&queue_signal_x);
+    if (n == 15 || n == 17) return reinterpret_cast<Slot>(&queue_wait_x);
+    if (n == 30) return reinterpret_cast<Slot>(&queue_present_x<30>);
+    if (n == 31) return reinterpret_cast<Slot>(&queue_copy_page_mappings);
+    if (n == 32) return reinterpret_cast<Slot>(&queue_present_x<32>);
+    // game+0x24821DD passes count, a list array, frame token and flags at slot 35.
+    if (n == 35) return reinterpret_cast<Slot>(&queue_execute_x);
     return nullptr;
 }
 
@@ -238,13 +303,17 @@ inline HRESULT WINAPI create_command_list_x(DeviceProxy* self, const void* desc,
     const UINT pc_node_mask = pc->GetNodeCount() == 1 ? 0 : args.node_mask;
     void* pc_list = nullptr;
     const HRESULT hr = pc->CreateCommandList(pc_node_mask,
-        static_cast<D3D12_COMMAND_LIST_TYPE>(args.type), allocator, initial_pso,
+        static_cast<D3D12_COMMAND_LIST_TYPE>(args.type), unwrap_list_allocator(allocator), initial_pso,
         __uuidof(ID3D12GraphicsCommandList), &pc_list);
     xbgtasix::logf("[d3d12_xs] Xbox slot 73 -> desktop CreateCommandList nodeMask=0x%x->0x%x "
                    "hr=0x%08lx", args.node_mask, pc_node_mask,
                    static_cast<unsigned long>(hr));
     if (FAILED(hr) || !pc_list) return FAILED(hr) ? hr : E_FAIL;
-    *out = wrap_command_list(static_cast<ID3D12GraphicsCommandList*>(pc_list));
+    // The title also requests the desktop IID for Xbox lists with implicit
+    // buffer chaining. It uses slot 139 to reset those lists after Close.
+    constexpr UINT enable_ib_chaining = 0x4;
+    const bool xbox_abi = xbox_list || (args.unknown_04 & enable_ib_chaining);
+    *out = wrap_command_list(static_cast<ID3D12GraphicsCommandList*>(pc_list), xbox_abi, self);
     return *out ? hr : E_OUTOFMEMORY;
 }
 
@@ -262,31 +331,50 @@ inline HRESULT WINAPI create_command_list_x(DeviceProxy* self, const void* desc,
 // 已知边界：浮点参数会丢（设备方法基本没有）；参数超过 9 个会丢尾部（D3D12 里没有）。
 inline void* wrap_host_object(IUnknown* pc, const char* kind);   // 定义在下方
 
-// 主机槽 36 = CreateFence（桌面 32）。文档 docs/host-vtable-offset.md 里它是九个
-// 交叉验证点之一；我们一直"同号转发"，于是被当成桌面 SetStablePowerState 调用，
-// 游戏拿到的是**裸 fence 对象**（vtable 只有 9 项）。实测崩溃链起点
-// `game+0x2482689 call *0x118(%rax)`（槽 35）就是在这种短 vtable 上越界取函数指针，
-// 一路跳进 vkd3d 的 CopyBufferRegion 那片代码后崩。
-// 这里按桌面签名真实现，并包一层 16 槽主机代理。
+inline HRESULT WINAPI create_shared_handle_x(DeviceProxy* self, ID3D12DeviceChild* object,
+                                               const SECURITY_ATTRIBUTES* attributes, DWORD access,
+                                               LPCWSTR name, HANDLE* handle) {
+    auto* pc = static_cast<ID3D12Device*>(self->pc);
+    if (auto* fence = as_fence_proxy(object)) object = fence->pc;
+    return pc->CreateSharedHandle(object, attributes, access, name, handle);
+}
+
+inline HRESULT WINAPI open_shared_handle_x(DeviceProxy* self, HANDLE handle, REFIID iid, void** out) {
+    auto* pc = static_cast<ID3D12Device*>(self->pc);
+    if (iid != __uuidof(ID3D12Fence) && iid != __uuidof(ID3D12Fence1))
+        return pc->OpenSharedHandle(handle, iid, out);
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12Fence1* fence = nullptr;
+    const HRESULT hr = pc->OpenSharedHandle(handle, __uuidof(ID3D12Fence1), reinterpret_cast<void**>(&fence));
+    if (FAILED(hr) || !fence) return hr;
+    *out = wrap_fence(fence, reinterpret_cast<IUnknown*>(self), fence->GetCreationFlags());
+    return *out ? hr : E_OUTOFMEMORY;
+}
+
+// Keep the native fence behind a guest ABI object. Queue and shared-handle
+// calls unwrap it before entering the driver, which checks vtable identity.
 inline HRESULT WINAPI create_fence_x(DeviceProxy* self, UINT64 initial_value, UINT flags,
                                      const GUID* riid, void** ppv) {
     if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid) return E_POINTER;
     ID3D12Fence* fence = nullptr;
+    const auto translated_flags = static_cast<D3D12_FENCE_FLAGS>(flags);
     const HRESULT hr = static_cast<ID3D12Device*>(self->pc)->CreateFence(
-        initial_value, static_cast<D3D12_FENCE_FLAGS>(flags), __uuidof(ID3D12Fence),
-        reinterpret_cast<void**>(&fence));
+        initial_value, translated_flags, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
     if (FAILED(hr) || !fence) return hr;
-    // 不能给 fence 包代理：vkd3d 在 queue->Signal/Wait 里会做
-    // `unsafe_impl_from_ID3D12Fence` 的 vtable 断言，拿到代理直接失败并卡死
-    // （t41 复现：unsafe_impl_from_ID3D12Fence Failed assertion）。
-    // 直接交出桌面 fence；若游戏按主机布局访问槽 9+，由 trace 的空调用仿真兜住。
-    *ppv = fence;
+    auto* proxy = wrap_fence(fence, reinterpret_cast<IUnknown*>(self), translated_flags);
+    if (!proxy) return E_OUTOFMEMORY;
+    const HRESULT result = FenceProxy::query_interface(proxy, *riid, ppv);
+    FenceProxy::release(proxy);
+    if (FAILED(result)) return result;
     static int seen = 0;
     if (seen++ < 8) {
         xbgtasix::logf("[d3d12_xs] 槽36 CreateFence initial=0x%llx flags=0x%x -> 主机代理 %p",
                        static_cast<unsigned long long>(initial_value), flags, *ppv);
     }
-    return S_OK;
+    return hr;
 }
 
 inline void* wrap_host_object(IUnknown* pc, const char* kind);   // 定义在下方
@@ -569,6 +657,13 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
     if (pc_desc.Width == 0) pc_desc.Width = 1;
     if (pc_desc.Height == 0) pc_desc.Height = 1;
 
+    const auto register_buffer = [&] {
+        if (pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !*out) return;
+        PresentCom<ID3D12Resource> buffer;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(buffer.out()))))
+            self->guest_buffers.add(buffer.get(), base_addr, pc_desc.Width);
+    };
+
     // 1) 首选：把这片内存当成"已存在的堆"，在上面放资源（真正共享数据）
     ID3D12Device3* dev3 = nullptr;
     if (SUCCEEDED(pc->QueryInterface(IID_PPV_ARGS(&dev3))) && dev3) {
@@ -584,6 +679,7 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
                            static_cast<unsigned long>(hr), out ? *out : nullptr);
             // 注意：dev3 只在函数末尾释放一次。这里若再 Release 会二次释放（GPT 指出的 bug）。
             if (SUCCEEDED(hr)) {
+                register_buffer();
                 dev3->Release();
                 return hr;
             }
@@ -605,6 +701,7 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
                                        static_cast<unsigned long>(hr), static_cast<void*>(fallback));
                     }
                     *out = fallback;
+                    register_buffer();
                     dev3->Release();
                     return S_OK;
                 }
@@ -631,6 +728,7 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
         return pc->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &buffer_desc,
                                            D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
     });
+    if (SUCCEEDED(hr)) register_buffer();
     xbgtasix::logf("[d3d12_xs] 槽133 -> committed 降级 hr=0x%08lx out=%p"
                    "（**数据不与标题内存共享**，仅验证对象 ABI）",
                    static_cast<unsigned long>(hr), out ? *out : nullptr);
@@ -1386,6 +1484,14 @@ inline void* wrap_host_object(IUnknown* pc, const char* kind) {
     if (!pc) return nullptr;
     pc->AddRef();
     return new ObjProxy{obj_vtable(kind, 0), pc, 1, kind};
+}
+
+inline ID3D12CommandAllocator* unwrap_list_allocator(ID3D12CommandAllocator* allocator) {
+    if (!allocator) return nullptr;
+    void** vtable = nullptr;
+    std::memcpy(&vtable, allocator, sizeof(vtable));
+    if (vtable != obj_vtable("CommandAllocator", 0)) return allocator;
+    return static_cast<ID3D12CommandAllocator*>(reinterpret_cast<ObjProxy*>(allocator)->pc);
 }
 
 // 主机槽 41 = **CreateCommandSignature**（IID 已确证：{C36A797C-EC80-4F0A-8985-A7B2475082D1}

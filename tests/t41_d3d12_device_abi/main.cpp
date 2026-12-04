@@ -45,6 +45,58 @@ struct CloseEvent {
     void operator()(void* h) const { CloseHandle(h); }
 };
 
+int check_fence_address(ID3D12Device* xbox, ID3D12Device* native, ID3D12CommandQueue* queue) {
+    void* raw = nullptr;
+    HRESULT hr = xbox->CreateFence(5, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence1), &raw);
+    if (FAILED(hr) || !raw) return fail("create Xbox Fence1", hr);
+    Com<ID3D12Fence1> fence(static_cast<ID3D12Fence1*>(raw));
+    hr = native->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence1), &raw);
+    if (FAILED(hr) || !raw) return fail("create native fence for comparison", hr);
+    Com<ID3D12Fence1> native_fence(static_cast<ID3D12Fence1*>(raw));
+
+    using Slot = void (WINAPI*)();
+    const Slot* fence_vtable = nullptr;
+    const Slot* native_vtable = nullptr;
+    std::memcpy(&fence_vtable, fence.get(), sizeof(fence_vtable));
+    std::memcpy(&native_vtable, native_fence.get(), sizeof(native_vtable));
+    if (fence_vtable == native_vtable) return fail("Xbox Fence1 must expose slot 12");
+
+    using GetAddress = D3D12_GPU_VIRTUAL_ADDRESS (WINAPI*)(ID3D12Fence1*);
+    const auto address_x = reinterpret_cast<GetAddress>(fence_vtable[12]);
+    const auto address = address_x(fence.get());
+    if (!address || address % alignof(LONG64)) return fail("slot 12 returns an aligned completion address");
+    auto* completion = reinterpret_cast<volatile LONG64*>(address);
+    const auto read_completion = [completion] { return InterlockedCompareExchange64(completion, 0, 0); };
+    if (read_completion() != 5) return fail("slot 12 publishes the initial fence value");
+
+    hr = xbox->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &raw);
+    if (FAILED(hr) || !raw) return fail("create GPU wait gate", hr);
+    Com<ID3D12Fence> gate(static_cast<ID3D12Fence*>(raw));
+    const Slot* queue_vtable = nullptr;
+    std::memcpy(&queue_vtable, queue, sizeof(queue_vtable));
+    using QueueFenceCall = HRESULT (WINAPI*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+    const auto signal_x = reinterpret_cast<QueueFenceCall>(queue_vtable[16]);
+    const auto wait_x = reinterpret_cast<QueueFenceCall>(queue_vtable[17]);
+    hr = wait_x(queue, gate.get(), 1);
+    if (FAILED(hr)) return fail("Xbox slot 17 must wait on the native gate", hr);
+    hr = signal_x(queue, fence.get(), 6);
+    const bool still_waiting = read_completion() == 5 && fence->GetCompletedValue() == 5;
+    const HRESULT release_gate = gate->Signal(1);
+    if (FAILED(hr)) return fail("Xbox slot 16 must signal the native fence", hr);
+    if (FAILED(release_gate)) return fail("open GPU wait gate", release_gate);
+    if (!still_waiting) return fail("slot 12 published a signal queued behind an unfinished wait");
+
+    const ULONGLONG deadline = GetTickCount64() + 10000;
+    while (read_completion() == 5 && GetTickCount64() < deadline) Sleep(1);
+    if (read_completion() != 6 || fence->GetCompletedValue() != 6)
+        return fail("slot 12 did not observe native GPU completion");
+    hr = fence->Signal(7);
+    if (FAILED(hr) || read_completion() != 7 || address_x(fence.get()) != address)
+        return fail("CPU signal must update the same fence address", hr);
+    std::puts("[t41] Fence1 slot 12: stable address tracked queued GPU and CPU completion");
+    return 0;
+}
+
 int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
     ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
     D3D12_COMMAND_LIST_TYPE type) {
@@ -63,6 +115,10 @@ int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &raw);
     if (FAILED(hr) || !raw) return fail("create upload buffer for slot 73", hr);
     Com<ID3D12Resource> upload(static_cast<ID3D12Resource*>(raw));
+    if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        const D3D12_VERTEX_BUFFER_VIEW view{upload->GetGPUVirtualAddress(), sizeof(UINT), sizeof(UINT)};
+        list->IASetVertexBuffers(0, 1, &view);
+    }
     raw = nullptr;
     hr = device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &desc,
         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), &raw);
@@ -74,6 +130,15 @@ int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
     Com<ID3D12Fence> fence(static_cast<ID3D12Fence*>(raw));
     std::unique_ptr<void, CloseEvent> completed(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!completed) return fail("create slot 73 fence event", HRESULT_FROM_WIN32(GetLastError()));
+    using Slot = void (WINAPI*)();
+    using SignalCall = HRESULT (WINAPI*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+    using ExecuteCall = void (WINAPI*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*, UINT64, UINT);
+    const Slot* queue_vtable = nullptr;
+    std::memcpy(&queue_vtable, queue, sizeof(queue_vtable));
+    const auto xbox_signal = reinterpret_cast<SignalCall>(queue_vtable[16]);
+    const auto xbox_execute = reinterpret_cast<ExecuteCall>(queue_vtable[35]);
+    const Slot* fence_vtable = nullptr;
+    std::memcpy(&fence_vtable, fence.get(), sizeof(fence_vtable));
 
     // Submit one copy on the initially open list, then reuse both allocator and
     // list after the fence. Read the bytes back to prove each copy ran on the queue.
@@ -97,8 +162,18 @@ int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
         hr = list->Close();
         if (FAILED(hr)) return fail("close slot 73 desktop list", hr);
         ID3D12CommandList* lists[]{list};
-        queue->ExecuteCommandLists(1, lists);
-        hr = queue->Signal(fence.get(), iteration);
+        if (iteration == 1) queue->ExecuteCommandLists(1, lists);
+        else xbox_execute(queue, 1, lists, 7, 3);
+        // Exercise both the desktop alias and the actual Xbox queue slot.
+        hr = iteration == 1 ? queue->Signal(fence.get(), iteration)
+                            : xbox_signal(queue, fence.get(), iteration);
+        const Slot* current_fence_vtable = nullptr;
+        std::memcpy(&current_fence_vtable, fence.get(), sizeof(current_fence_vtable));
+        if (current_fence_vtable != fence_vtable) {
+            // The old route overwrites the vtable. Avoid a virtual Release on that object.
+            fence.release();
+            return fail("Xbox queue slot 16 overwrote the fence vtable", hr);
+        }
         if (FAILED(hr)) return fail("signal slot 73 submission fence", hr);
         hr = fence->SetEventOnCompletion(iteration, completed.get());
         if (FAILED(hr)) return fail("arm slot 73 fence event", hr);
@@ -114,7 +189,7 @@ int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
         readback->Unmap(0, &no_range);
         if (seen != payload) return fail("slot 73 queue did not copy the expected payload");
     }
-    std::printf("[t41] slot 73 %s: two GPU copies matched after fence (including Reset)\n",
+    std::printf("[t41] slot 73 %s: two GPU copies matched after fence (including Xbox queue slots 16 and 35)\n",
         type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" : "COMPUTE");
     return 0;
 }
@@ -224,6 +299,7 @@ int main(int argc, char** argv) {
     if (hr != E_NOINTERFACE || raw) return fail("slot 8 must reject unrelated interfaces", hr);
     hr = create_queue(xbox.get(), nullptr, __uuidof(ID3D12CommandQueue), &raw);
     if (hr != E_INVALIDARG || raw) return fail("slot 8 must reject a null descriptor", hr);
+    if (check_fence_address(xbox.get(), native.get(), direct_queue.get())) return 1;
 
     using XboxDescriptorHeapCall = HRESULT (WINAPI*)(ID3D12Device*,
         const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
@@ -330,6 +406,20 @@ int main(int argc, char** argv) {
     const auto make_list = reinterpret_cast<XboxListCall>(vtable[73]);
     constexpr GUID xbox_list_iid{0xc3827890, 0x4024, 0x474c,
         {0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74}};
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER parameter{};
+    parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameter.DescriptorTable = {1, &range};
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_DESC signature{1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* serialized = nullptr;
+    hr = D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr);
+    if (FAILED(hr) || !serialized) return fail("serialize the root descriptor table", hr);
+    Com<ID3DBlob> signature_data(serialized);
+    hr = native->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                     __uuidof(ID3D12RootSignature), &raw);
+    if (FAILED(hr) || !raw) return fail("create the root descriptor table signature", hr);
+    Com<ID3D12RootSignature> root_signature(static_cast<ID3D12RootSignature*>(raw));
     for (const auto type : {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE}) {
         raw = nullptr;
         hr = xbox->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), &raw);
@@ -359,8 +449,19 @@ int main(int argc, char** argv) {
         auto list132 = reinterpret_cast<XboxListStateCall>(list_vtable[132]);
         list131(xbox_list.get(), 0xc3c0, 0x80020000, 0, 0xffffffffff00ull);
         list132(xbox_list.get(), 0x700000, 0, 0, 0xffffffffff00ull);
-        ID3D12DescriptorHeap* heaps[] = {sampler_heap.get()};
-        xbox_list->SetDescriptorHeaps(1, heaps);
+        if (xbox_list->Close() != S_OK) return fail("Xbox command-list proxy initial Close");
+        using ResetX = HRESULT (WINAPI*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*,
+                                          ID3D12PipelineState*, UINT);
+        hr = reinterpret_cast<ResetX>(list_vtable[139])(xbox_list.get(), allocator.get(), nullptr, 0);
+        if (FAILED(hr)) return fail("Xbox slot 139 must reopen a closed list", hr);
+        using SetHeaps = void (WINAPI*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
+        using SetRoot = void (WINAPI*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
+        using SetRootTable = void (WINAPI*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+        const bool graphics = type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12DescriptorHeap* xbox_heaps[] = {nullptr, sampler_heap.get()};
+        reinterpret_cast<SetHeaps>(list_vtable[32])(xbox_list.get(), 2, xbox_heaps);
+        reinterpret_cast<SetRoot>(list_vtable[graphics ? 34 : 33])(xbox_list.get(), root_signature.get());
+        reinterpret_cast<SetRootTable>(list_vtable[graphics ? 36 : 35])(xbox_list.get(), 0, {gpu});
         if (xbox_list->Close() != S_OK) return fail("Xbox command-list proxy Close");
         hr = make_list(xbox.get(), desc, allocator.get(), nullptr, &__uuidof(ID3D12CommandQueue),
                        &result.out);
@@ -369,6 +470,14 @@ int main(int argc, char** argv) {
         if (hr != E_POINTER) return fail("slot 73 must reject a null output", hr);
 
         const auto& desktop_list_iid = __uuidof(ID3D12GraphicsCommandList);
+        const UINT chained_desc[] = {desc[0], 6, 1, 0};
+        hr = make_list(xbox.get(), chained_desc, allocator.get(), nullptr, &desktop_list_iid, &raw);
+        if (FAILED(hr) || !raw) return fail("create a chained list with the desktop IID", hr);
+        Com<ID3D12GraphicsCommandList> chained_list(static_cast<ID3D12GraphicsCommandList*>(raw));
+        const Slot* chained_slots = nullptr;
+        std::memcpy(&chained_slots, chained_list.get(), sizeof(chained_slots));
+        if (chained_slots != list_vtable) return fail("chained list must use the Xbox recording ABI");
+        if (FAILED(chained_list->Close())) return fail("close the chained list");
         const UINT invalid_descs[][4] = {
             {99, 2, 1, 0}, // unsupported list type
             {static_cast<UINT>(type), 2, 0, 0}, // node mask zero is not a console descriptor
@@ -383,6 +492,15 @@ int main(int argc, char** argv) {
         if (FAILED(hr) || !result.out || result.before != 0x11223344 || result.after != 0xaabbccdd)
             return fail("slot 73 desktop IID must create a real command list", hr);
         Com<ID3D12GraphicsCommandList> list(static_cast<ID3D12GraphicsCommandList*>(result.out));
+        ID3D12DescriptorHeap* heaps[] = {sampler_heap.get()};
+        list->SetDescriptorHeaps(1, heaps);
+        if (graphics) {
+            list->SetGraphicsRootSignature(root_signature.get());
+            list->SetGraphicsRootDescriptorTable(0, {gpu});
+        } else {
+            list->SetComputeRootSignature(root_signature.get());
+            list->SetComputeRootDescriptorTable(0, {gpu});
+        }
 
         const UINT queue_desc[]{static_cast<UINT>(type), 0, 0, xbox->GetNodeCount() == 1 ? 0u : 1u};
         raw = nullptr;

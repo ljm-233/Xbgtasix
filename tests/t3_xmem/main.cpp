@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "xbgtasix/trace.h"
+#include "xbgtasix/page_mappings.h"
 
 // 与 src/xmem/xmem.cpp 的定义逐字一致（没有公开头文件可用，只能手动对齐）
 // 真实布局（XMem 的查询结构），与小写字段名对应：
@@ -52,6 +53,8 @@ void* __cdecl XMemVirtualAlloc(void* address, size_t size, uint32_t type,
 int __cdecl XMemAllocatePhysicalPages(uint64_t flags, size_t* count, uint64_t* pages);
 int __cdecl XMemFreePhysicalPages(size_t count, uint64_t* pages);
 void* __cdecl XMemMapPhysicalPages(void* address, size_t count, uint64_t* pages);
+HRESULT WINAPI XMemApplyGpuPageMappings(UINT count, const xbgtasix::PageMappingBatch* batches,
+                                       UINT64 pool, UINT pool_pages);
 int __cdecl XMemVirtualQuery(void* process, const void* address, XMemBasicInformation* out);
 bool __cdecl XMemGetWorkingSetStatistics(XMemWorkingSetStatistics* stats);
 }
@@ -315,6 +318,65 @@ void test_placeholder() {
     ok(VirtualFree(base, 0, MEM_RELEASE), "placeholder: release the first range");
 }
 
+void test_gpu_page_aliases() {
+    if (!GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "MapViewOfFile3")) return;
+    using xbgtasix::PageMappingBatch;
+    using xbgtasix::PageMappingKind;
+    using xbgtasix::PageMappingRange;
+    constexpr auto page = xbgtasix::kGpuPageSize;
+    constexpr DWORD reserve_64k = 0x20400000 | MEM_RESERVE;
+    auto* pool = static_cast<unsigned char*>(XMemVirtualAlloc(nullptr, 2 * page, reserve_64k, 0, 0x2004));
+    auto* arena = static_cast<unsigned char*>(XMemVirtualAlloc(nullptr, 4 * page, reserve_64k, 0, 0x801));
+    ok(pool && arena, "page mapping: reserve source and destination");
+    if (!pool || !arena) return;
+    uint64_t physical[2]{};
+    size_t page_count = 2;
+    if (!XMemAllocatePhysicalPages(0, &page_count, physical)) {
+        ok(false, "page mapping: allocate source pages");
+        return;
+    }
+    std::memset(reinterpret_cast<void*>(physical[0]), 0x21, page);
+    std::memset(reinterpret_cast<void*>(physical[1]), 0x42, page);
+    const bool mapped = XMemMapPhysicalPages(pool, page_count, physical) == pool;
+    XMemFreePhysicalPages(page_count, physical);
+    ok(mapped, "page mapping: back the pool");
+    if (!mapped) return;
+
+    const UINT64 pool_address = reinterpret_cast<UINT64>(pool);
+    const UINT64 destination = reinterpret_cast<UINT64>(arena);
+    const PageMappingRange initial[]{{PageMappingKind::Increment, 0, 2}, {PageMappingKind::Repeat, 1, 2}};
+    const PageMappingBatch batch{destination, 2, initial};
+    const PageMappingRange bad{PageMappingKind::Increment, 1, 2};
+    const PageMappingBatch invalid{destination, 1, &bad};
+    ok(XMemApplyGpuPageMappings(1, &invalid, pool_address, 2) == E_INVALIDARG,
+       "page mapping: reject an out-of-range source");
+    const PageMappingBatch unreadable{destination, 1, reinterpret_cast<const PageMappingRange*>(arena)};
+    ok(XMemApplyGpuPageMappings(1, &unreadable, pool_address, 2) == E_INVALIDARG,
+       "page mapping: reject a range array in uncommitted memory");
+    const HRESULT hr = XMemApplyGpuPageMappings(1, &batch, pool_address, 2);
+    ok(hr == S_OK, "page mapping: attach incrementing and repeated pages");
+    if (FAILED(hr)) return;
+    ok(arena[0] == 0x21 && arena[page] == 0x42 &&
+       arena[2 * page] == 0x42 && arena[3 * page] == 0x42, "page mapping: initial bytes");
+    pool[page + 0x10] = 0x83;
+    ok(arena[page + 0x10] == 0x83 && arena[3 * page + 0x10] == 0x83,
+       "page mapping: pool writes reach existing views");
+    arena[2 * page + 0x20] = 0xa6;
+    ok(pool[page + 0x20] == 0xa6 && arena[3 * page + 0x20] == 0xa6,
+       "page mapping: writes through a repeated view reach its peers");
+
+    const PageMappingRange removal[]{{PageMappingKind::Skip, 0, 1}, {PageMappingKind::Unmap, 0, 3}};
+    const PageMappingBatch removed{destination, 2, removal};
+    ok(XMemApplyGpuPageMappings(1, &removed, 0, 0) == S_OK, "page mapping: skip and unmap");
+    MEMORY_BASIC_INFORMATION info{};
+    ok(VirtualQuery(arena + page, &info, sizeof(info)) && info.State == MEM_RESERVE && arena[0] == 0x21,
+       "page mapping: unmapped pages become reserved and skipped pages survive");
+    const PageMappingRange remap{PageMappingKind::Repeat, 0, 1};
+    const PageMappingBatch remapped{destination + page, 1, &remap};
+    ok(XMemApplyGpuPageMappings(1, &remapped, pool_address, 2) == S_OK && arena[page] == 0x21,
+       "page mapping: a released page can reference a different source");
+}
+
 double now_ms() {
     LARGE_INTEGER f, c;
     QueryPerformanceFrequency(&f);
@@ -342,6 +404,7 @@ int main(int argc, char** argv) {
     test_region_granularity();
     test_query_after_free();
     test_placeholder();
+    test_gpu_page_aliases();
 
     const Stats end = stats();
     ok(end.TotalBytes == 0 && end.AllocationCount == 0, "end: no leak");

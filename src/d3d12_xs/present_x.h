@@ -20,6 +20,48 @@ struct PresentPlaneHeader {
 };
 static_assert(offsetof(PresentPlaneHeader, resources) == 16);
 
+struct PresentPlacement {
+    float left;
+    float top;
+    float right;
+    float bottom;
+};
+
+struct PresentPlane {
+    PresentPlaneHeader header;
+    const RECT* source_rects;
+    const PresentPlacement* placements;
+    DXGI_COLOR_SPACE_TYPE color_space;
+    UINT scale_filter;
+    UINT extension_count;
+    const void* extensions;
+    UINT flags;
+};
+static_assert(offsetof(PresentPlane, flags) == 64 && sizeof(PresentPlane) == 72);
+
+struct PresentParameters {
+    float immediate_threshold;
+    UINT view_count;
+    UINT extension_count;
+    const void* extensions;
+    UINT flags;
+};
+static_assert(offsetof(PresentParameters, flags) == 24 && sizeof(PresentParameters) == 32);
+
+inline bool is_full_surface(const PresentPlane& plane, const D3D12_RESOURCE_DESC& desc) {
+    if (plane.color_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 || plane.scale_filter ||
+        plane.extension_count || plane.flags) return false;
+    if (const auto* rect = plane.source_rects) {
+        if (rect->left != 0 || rect->top != 0 || rect->right != static_cast<LONG>(desc.Width) ||
+            rect->bottom != static_cast<LONG>(desc.Height)) return false;
+    }
+    if (const auto* placement = plane.placements) {
+        if (placement->left != 0 || placement->top != 0 || placement->right != 1 ||
+            placement->bottom != 1) return false;
+    }
+    return true;
+}
+
 template <typename T>
 class PresentCom {
 public:
@@ -50,14 +92,6 @@ public:
         xbgtasix::logf("[d3d12_xs] present 诊断：PresentWindow::open(%u, %u) 开始", width, height);
         width_ = static_cast<int>(width);
         height_ = static_cast<int>(height);
-        if (width_ > 1280) {
-            height_ = std::max(1, MulDiv(height_, 1280, width_));
-            width_ = 1280;
-        }
-        if (height_ > 720) {
-            width_ = std::max(1, MulDiv(width_, 720, height_));
-            height_ = 720;
-        }
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stop_) return HRESULT_FROM_WIN32(GetLastError());
         ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -154,7 +188,7 @@ public:
     }
 
     HRESULT present(ID3D12CommandQueue* queue, ID3D12Resource* source,
-                    const D3D12_RESOURCE_DESC& desc) {
+                    const D3D12_RESOURCE_DESC& desc, UINT sync_interval = 1) {
         if (!IsWindow(window_.get())) return DXGI_ERROR_INVALID_CALL;
         if (FAILED(copy_error_)) return copy_error_;
         if (desc.Width != mode_.Width || desc.Height != mode_.Height || desc.Format != mode_.Format) {
@@ -204,7 +238,18 @@ public:
             copy_error_ = hr;
             return hr;
         }
-        return chain_->Present(1, 0);
+        hr = chain_->Present(sync_interval, 0);
+        if (hr == S_OK) {
+            ++consecutive_presents_;
+            if (consecutive_presents_ == 1 || consecutive_presents_ % 120 == 0) {
+                xbgtasix::logf("[d3d12_xs] DXGI Present consecutive=%llu size=%ux%u format=%u",
+                               static_cast<unsigned long long>(consecutive_presents_), mode_.Width,
+                               mode_.Height, static_cast<unsigned>(mode_.Format));
+            }
+        } else {
+            consecutive_presents_ = 0;
+        }
+        return hr;
     }
 
 private:
@@ -223,6 +268,7 @@ private:
     PresentCom<ID3D12Fence> fence_;
     DXGI_SWAP_CHAIN_DESC1 mode_{};
     UINT64 fence_value_ = 0;
+    UINT64 consecutive_presents_ = 0;
     HRESULT copy_error_ = S_OK;
 };
 

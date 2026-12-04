@@ -59,6 +59,7 @@ inline int check_present_x(ID3D12Device* xbox, ID3D12Device* native) {
     Com<ID3D12CommandQueue> queue(raw_queue);
     std::memcpy(&vtable, static_cast<void*>(queue.get()), sizeof(vtable));
     const auto present = reinterpret_cast<PresentCall>(vtable[30]);
+    const auto present_full = reinterpret_cast<PresentCall>(vtable[32]);
 
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
@@ -81,11 +82,35 @@ inline int check_present_x(ID3D12Device* xbox, ID3D12Device* native) {
         UINT padding;
         ID3D12Resource* const* resources;
     } plane{7, 1, 0, &raw_texture};
+    RECT source_rect{0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)};
+    const float placement[]{0, 0, 1, 1};
+    struct {
+        UINT64 token;
+        UINT count;
+        ID3D12Resource* const* resources;
+        const RECT* layout;
+        const float* placement;
+        UINT color_space;
+        UINT filter;
+        UINT extension_count;
+        const void* extensions;
+        UINT flags;
+    } full_plane{8, 1, &raw_texture, &source_rect, placement, 0, 0, 0, nullptr, 0};
+    struct {
+        float threshold;
+        UINT views;
+        UINT extension_count;
+        const void* extensions;
+        UINT flags;
+    } params{};
+    --source_rect.right;
     if (present(queue.get(), 1, nullptr, nullptr) != E_INVALIDARG ||
         present(queue.get(), 2, &plane, nullptr) != E_NOTIMPL ||
-        present(queue.get(), 1, &plane, &plane) != E_NOTIMPL || find_window()) {
+        present(queue.get(), 1, &plane, &plane) != E_NOTIMPL ||
+        present_full(queue.get(), 1, &full_plane, &params) != E_NOTIMPL || find_window()) {
         return fail("reject invalid and unsupported calls before creating a window");
     }
+    ++source_rect.right;
     hr = present(queue.get(), 1, &plane, nullptr);
     if (hr != S_OK) return fail("create flip chain and present source", hr);
     HWND window = find_window();
@@ -94,12 +119,11 @@ inline int check_present_x(ID3D12Device* xbox, ID3D12Device* native) {
         client.right != static_cast<LONG>(desc.Width) || client.bottom != static_cast<LONG>(desc.Height)) {
         return fail("verify the presentation window and client dimensions");
     }
-    ++plane.token;
-    hr = present(queue.get(), 1, &plane, nullptr);
-    if (hr != S_OK || find_window() != window) return fail("present again using the same window", hr);
+    hr = present_full(queue.get(), 1, &full_plane, &params);
+    if (hr != S_OK || find_window() != window) return fail("slot 32 present with full layout", hr);
     hr = present(queue.get(), 0, nullptr, nullptr);
     if (FAILED(hr) || IsWindow(window)) return fail("unbind and destroy the window", hr);
-    std::puts("[t41] slot 30: one-plane texture copied to a DXGI flip chain twice");
+    std::puts("[t41] slots 30 and 32: one-plane texture copied to the same DXGI flip chain");
     return 0;
 }
 

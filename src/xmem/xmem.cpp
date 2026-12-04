@@ -6,6 +6,7 @@
 //   [推断]  由公开资料合理推导，但无逐字定义
 //   [自定]  完全由本项目选定，仅由 tests/t3_xmem 锁住，拿到 xmem.h 后必须替换
 #include "xbgtasix/trace.h"
+#include "xbgtasix/page_mappings.h"
 
 #include <windows.h>
 
@@ -337,23 +338,98 @@ namespace {
 struct Region {
     uint8_t* base;
     size_t size;
+    enum class Backing { Private, Alias, Pool } backing = Backing::Private;
+    HANDLE pool = nullptr;
 };
 std::mutex g_res_mu;
 std::vector<Region> g_reserved;
 std::atomic<bool> g_veh_installed{false};
 
-bool commit_page_covering(void* fault_addr) {
-    auto p = reinterpret_cast<uint8_t*>(fault_addr);
-    std::lock_guard<std::mutex> lock(g_res_mu);
-    for (const auto& r : g_reserved) {
-        if (p >= r.base && p < r.base + r.size) {
-            // 按 64KB 对齐提交这一页（主机页大小就是 64KB）
-            uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(0xFFFF);
-            void* got = VirtualAlloc(reinterpret_cast<void*>(a), 0x10000, MEM_COMMIT, PAGE_READWRITE);
-            return got != nullptr;
-        }
+template <typename Function>
+Function section_function(const char* name) {
+    const auto symbol = GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), name);
+    Function fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(symbol));
+    std::memcpy(&fn, &symbol, sizeof(fn));
+    return fn;
+}
+
+void* allocate_placeholder(void* address, size_t size, DWORD type, DWORD protect) {
+    static const auto alloc = section_function<decltype(&VirtualAlloc2)>("VirtualAlloc2");
+    if (!alloc) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return nullptr;
     }
-    return false;
+    return alloc(GetCurrentProcess(), address, size, type, protect, nullptr, 0);
+}
+
+Region* find_reservation(void* address, size_t size) {
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    for (auto it = g_reserved.rbegin(); it != g_reserved.rend(); ++it) {
+        auto& region = *it;
+        const auto base = reinterpret_cast<uintptr_t>(region.base);
+        if (start >= base && start - base <= region.size && size <= region.size - (start - base))
+            return &region;
+    }
+    return nullptr;
+}
+
+bool readable_mapping_input(const void* input, size_t size) {
+    auto address = reinterpret_cast<uintptr_t>(input);
+    if (size > UINTPTR_MAX - address) return false;
+    const auto end = address + size;
+    while (address < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT ||
+            (info.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_EXECUTE))) return false;
+        address = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+    }
+    return true;
+}
+
+bool split_placeholder(void* address, size_t size) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_RESERVE) return false;
+    if (info.BaseAddress == address && info.RegionSize == size) return true;
+    return VirtualFree(address, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != FALSE;
+}
+
+void* map_section(HANDLE section, void* address, uint64_t offset, size_t size) {
+    static const auto map = section_function<decltype(&MapViewOfFile3)>("MapViewOfFile3");
+    return map ? map(section, GetCurrentProcess(), address, offset, size, MEM_REPLACE_PLACEHOLDER,
+                     PAGE_READWRITE, nullptr, 0) : nullptr;
+}
+
+bool replace_alias_page(void* address, HANDLE pool, uint64_t offset) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(address, &info, sizeof(info)) ||
+        (info.State != MEM_RESERVE && info.State != MEM_COMMIT)) return false;
+    if (info.State == MEM_COMMIT) {
+        if (info.AllocationBase != address || info.RegionSize != kPhysPage) return false;
+        if (info.Type == MEM_MAPPED) {
+            static const auto unmap = section_function<decltype(&UnmapViewOfFile2)>("UnmapViewOfFile2");
+            if (!unmap || !unmap(GetCurrentProcess(), address, MEM_PRESERVE_PLACEHOLDER)) return false;
+        } else if (!VirtualFree(address, kPhysPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            return false;
+        }
+    } else if (pool && !split_placeholder(address, kPhysPage)) {
+        return false;
+    }
+    return !pool || map_section(pool, address, offset, kPhysPage) == address;
+}
+
+bool commit_page_covering(void* fault_addr) {
+    std::lock_guard<std::mutex> lock(g_res_mu);
+    auto* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fault_addr) & ~(kPhysPage - 1));
+    const auto* region = find_reservation(fault_addr, 1);
+    if (!region) return false;
+    if (region->backing != Region::Backing::Private) {
+        if (region->pool || !split_placeholder(page, kPhysPage)) return false;
+        return allocate_placeholder(page, kPhysPage, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                                    PAGE_READWRITE) != nullptr;
+    }
+    return VirtualAlloc(page, kPhysPage, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
 LONG WINAPI lazy_commit_handler(PEXCEPTION_POINTERS info) {
@@ -477,23 +553,6 @@ void* reserve_aligned(size_t size, size_t align, uint32_t wt, uint32_t wp) {
     return nullptr;
 }
 
-void* allocate_placeholder(void* address, size_t size, DWORD type, DWORD protect) {
-    using Alloc = void* (WINAPI*)(HANDLE, void*, SIZE_T, ULONG, ULONG,
-                                  MEM_EXTENDED_PARAMETER*, ULONG);
-    static const auto alloc = [] {
-        const auto symbol = GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2");
-        Alloc fn = nullptr;
-        static_assert(sizeof(fn) == sizeof(symbol));
-        std::memcpy(&fn, &symbol, sizeof(fn));
-        return fn;
-    }();
-    if (!alloc) {
-        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-        return nullptr;
-    }
-    return alloc(GetCurrentProcess(), address, size, type, protect, nullptr, 0);
-}
-
 }  // namespace
 
 __declspec(dllexport) void* __cdecl XMemVirtualAlloc(void* address, size_t size,
@@ -504,6 +563,7 @@ __declspec(dllexport) void* __cdecl XMemVirtualAlloc(void* address, size_t size,
     const uint32_t placeholder = alloc_type & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER);
     const uint32_t wt = win_alloc_type(alloc_type) | placeholder;
     const uint32_t wp = win_protect(protect);
+    Region::Backing backing = Region::Backing::Private;
 
     size_t base = reinterpret_cast<size_t>(address);
     size_t len = round_up(size, gran);
@@ -543,6 +603,13 @@ __declspec(dllexport) void* __cdecl XMemVirtualAlloc(void* address, size_t size,
                                len_now / 1048576.0);
             }
         }
+    } else if (!address && gran == kPhysPage && wt == MEM_RESERVE &&
+               ((wp == PAGE_NOACCESS && (protect & 0x800)) ||
+                (wp == PAGE_READWRITE && (protect & 0x2000)))) {
+        // Observed on the title's GPU address arena and streaming source pool.
+        p = allocate_placeholder(nullptr, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS);
+        if (p) backing = wp == PAGE_NOACCESS ? Region::Backing::Alias : Region::Backing::Pool;
+        else p = reserve_aligned(len, 0, wt, wp);
     } else if (wt & MEM_RESERVE) {
         const size_t align = (base == 0 && gran > XMEM_PAGE_SIZE) ? gran : 0;
         p = reserve_aligned(len, align, wt, wp);
@@ -561,7 +628,7 @@ __declspec(dllexport) void* __cdecl XMemVirtualAlloc(void* address, size_t size,
     // A placeholder becomes eligible for lazy commit after replacement.
     if ((wt & (MEM_COMMIT | MEM_RESERVE_PLACEHOLDER)) == 0) {
         std::lock_guard<std::mutex> lock(g_res_mu);
-        g_reserved.push_back(Region{static_cast<uint8_t*>(p), len});
+        g_reserved.push_back(Region{static_cast<uint8_t*>(p), len, backing});
         if (!g_veh_installed.exchange(true)) {
             AddVectoredExceptionHandler(1, lazy_commit_handler);
         }
@@ -680,6 +747,31 @@ __declspec(dllexport) void* __cdecl XMemMapPhysicalPages(void* va, size_t num_pa
     }
     auto* dst = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(va) &
                                            ~(static_cast<uintptr_t>(kPhysPage) - 1));
+    bool shared = false;
+    if (page_array) {
+        const size_t size = num_pages * kPhysPage;
+        std::lock_guard<std::mutex> lock(g_res_mu);
+        auto* region = find_reservation(dst, size);
+        if (region && region->backing == Region::Backing::Pool &&
+            region->base == dst && region->size == size) {
+            if (!region->pool) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (VirtualQuery(dst, &info, sizeof(info)) && info.State == MEM_RESERVE &&
+                    info.BaseAddress == dst && info.RegionSize == size) {
+                    HANDLE pool = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                        static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+                    if (pool && map_section(pool, dst, 0, size) == dst) region->pool = pool;
+                    else if (pool) CloseHandle(pool);
+                }
+                if (!region->pool) {
+                    if (allocate_placeholder(dst, size, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                                             PAGE_READWRITE) != dst) return nullptr;
+                    region->backing = Region::Backing::Private;
+                }
+            }
+            shared = region->pool != nullptr;
+        }
+    }
     // Mapping backs a reserved range with accessible memory. Commit before
     // copying so a write to each new page does not have to fault first.
     MEMORY_BASIC_INFORMATION region{};
@@ -698,10 +790,58 @@ __declspec(dllexport) void* __cdecl XMemMapPhysicalPages(void* va, size_t num_pa
     }
     static int logged = 0;
     if (logged++ < 16) {
-        xbgtasix::logf("[xmem] XMemMapPhysicalPages %zu 页 -> %p（拷贝语义：PC 无物理页别名）",
-                       num_pages, dst);
+        xbgtasix::logf("[xmem] XMemMapPhysicalPages %zu pages -> %p backing=%s",
+                       num_pages, dst, shared ? "shared section" : "private copy");
     }
     return va;
+}
+
+__declspec(dllexport) HRESULT WINAPI XMemApplyGpuPageMappings(
+    UINT count, const xbgtasix::PageMappingBatch* batches, UINT64 pool_address, UINT pool_pages) {
+    using xbgtasix::PageMappingKind;
+    if (pool_address % kPhysPage || !readable_mapping_input(batches, sizeof(*batches) * count))
+        return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(g_res_mu);
+    auto* source = find_reservation(reinterpret_cast<void*>(pool_address), UINT64{pool_pages} * kPhysPage);
+    const HANDLE pool = source ? source->pool : nullptr;
+    const UINT64 pool_offset = pool ? pool_address - reinterpret_cast<UINT64>(source->base) : 0;
+
+    // Validate the full batch before changing any page. An OS mapping failure
+    // is reported at the first affected page.
+    for (bool apply : {false, true}) {
+        for (UINT i = 0; i < count; ++i) {
+            const auto& batch = batches[i];
+            UINT64 address = batch.destination;
+            if (address % kPhysPage ||
+                !readable_mapping_input(batch.ranges, sizeof(*batch.ranges) * batch.range_count))
+                return E_INVALIDARG;
+            for (UINT j = 0; j < batch.range_count; ++j) {
+                const auto& range = batch.ranges[j];
+                const UINT64 bytes = UINT64{range.page_count} * kPhysPage;
+                const bool mapped = range.kind == PageMappingKind::Increment || range.kind == PageMappingKind::Repeat;
+                if (range.kind > PageMappingKind::Skip || bytes > UINT64_MAX - address) return E_INVALIDARG;
+                if (!range.page_count) continue;
+                const auto* target = find_reservation(reinterpret_cast<void*>(address), bytes);
+                if (!target || target->backing != Region::Backing::Alias) return E_NOTIMPL;
+                if (mapped) {
+                    const UINT pages_needed = range.kind == PageMappingKind::Repeat ? 1 : range.page_count;
+                    if (range.first_page >= pool_pages || pages_needed > pool_pages - range.first_page)
+                        return E_INVALIDARG;
+                    if (!pool) return E_NOTIMPL;
+                }
+                if (apply && range.kind != PageMappingKind::Skip) {
+                    UINT64 offset = pool_offset + UINT64{range.first_page} * kPhysPage;
+                    for (UINT64 at = address; at < address + bytes; at += kPhysPage) {
+                        if (!replace_alias_page(reinterpret_cast<void*>(at), mapped ? pool : nullptr, offset))
+                            return E_FAIL;
+                        if (range.kind == PageMappingKind::Increment) offset += kPhysPage;
+                    }
+                }
+                address += bytes;
+            }
+        }
+    }
+    return S_OK;
 }
 
 __declspec(dllexport) int __cdecl XMemMapPhysicalPagesScatter(void** addresses, size_t num_pages,

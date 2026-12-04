@@ -1,10 +1,11 @@
 
-// The Xbox command-list interface keeps the ordinary D3D12 list methods at
-// their observed positions and adds console methods after the desktop list.
+// The Xbox list shares the initial COM slots with desktop D3D12 and has its
+// own slot order for some recording commands and console extensions.
 // The game reaches slots 131/132 immediately after creation; those methods are
 // state/setup hooks on the console and have no desktop equivalent. They are
 // deliberately harmless no-ops until their state semantics are established.
 struct CommandListProxy;
+inline ID3D12CommandAllocator* unwrap_list_allocator(ID3D12CommandAllocator* allocator);
 
 struct ObservedCommandListDesc {
     UINT type;
@@ -117,12 +118,32 @@ uintptr_t WINAPI forward_list_slot(void* self, uintptr_t a1 = 0, uintptr_t a2 = 
     return reinterpret_cast<Fn>(vt[idx])(proxy->pc, a1, a2, a3, a4, a5, a6, a7, a8, a9);
 }
 
-struct CommandListProxy {
+struct XboxCommandListPrefix {
     const Slot* vtable;
+    std::array<UINT64, 2> reserved{};
+    UINT* put = nullptr;
+    UINT* limit = nullptr;
+    UINT* draw_limit = nullptr;
+    UINT* api_limit = nullptr;
+    UINT* unbiased_limit = nullptr;
+    // The title copies 16-byte root-signature state blocks at 0x544 and 0x554.
+    // Keep that guest state separate from the native list and proxy reference count.
+    std::array<std::byte, 0x564 - 0x40> title_state{};
+};
+static_assert(offsetof(XboxCommandListPrefix, put) == 0x18);
+static_assert(offsetof(XboxCommandListPrefix, api_limit) == 0x30);
+static_assert(offsetof(XboxCommandListPrefix, title_state) == 0x40);
+static_assert(sizeof(XboxCommandListPrefix) == 0x568);
+
+struct CommandListProxy {
+    // This title inlines a put-buffer fast path. Equal cursor and limits select
+    // the SDK's out-of-line calls and keep guest packet writes off host memory.
+    XboxCommandListPrefix xbox;
     ID3D12GraphicsCommandList* pc;
     std::atomic<ULONG> refs{1};
+    DeviceProxy* owner = nullptr;
 };
-static_assert(offsetof(CommandListProxy, vtable) == 0 && offsetof(CommandListProxy, pc) == 8);
+static_assert(offsetof(CommandListProxy, xbox) == 0);
 
 inline ULONG WINAPI list_add_ref(CommandListProxy* self) {
     return self->refs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -132,8 +153,10 @@ inline ULONG WINAPI list_release(CommandListProxy* self) {
     const ULONG refs = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (refs == 0) {
         auto* pc = self->pc;
+        auto* owner = self->owner;
         delete self;
         pc->Release();
+        if (owner) release(owner);
     }
     return refs;
 }
@@ -183,7 +206,14 @@ inline HRESULT WINAPI list_reset(CommandListProxy* self, ID3D12CommandAllocator*
                                  ID3D12PipelineState* initial_pso) {
     xbgtasix::logf("[d3d12_xs] Xbox command list Reset allocator=%p pso=%p",
                    static_cast<void*>(allocator), static_cast<void*>(initial_pso));
-    return self->pc->Reset(allocator, initial_pso);
+    return self->pc->Reset(unwrap_list_allocator(allocator), initial_pso);
+}
+
+inline HRESULT WINAPI list_reset_x(CommandListProxy* self, ID3D12CommandAllocator* allocator,
+                                    ID3D12PipelineState* initial_pso, UINT flags) {
+    // Desktop reset starts a fresh recording and applies its own synchronization rules.
+    if (!allocator || (flags & ~7u)) return E_INVALIDARG;
+    return list_reset(self, allocator, initial_pso);
 }
 
 inline void WINAPI list_set_descriptor_heaps(CommandListProxy* self, UINT count,
@@ -191,8 +221,69 @@ inline void WINAPI list_set_descriptor_heaps(CommandListProxy* self, UINT count,
     // D3D12 can bind at most one heap of each shader-visible heap type.
     std::array<ID3D12DescriptorHeap*, 2> native{};
     if (count > native.size() || (count != 0 && !heaps)) return;
-    for (UINT i = 0; i < count; ++i) native[i] = unwrap_descriptor_heap(heaps[i]);
-    self->pc->SetDescriptorHeaps(count, native.data());
+    UINT bound_count = 0;
+    for (UINT i = 0; i < count; ++i) {
+        // The Xbox caller may supply a null entry for an absent heap.
+        if (heaps[i]) native[bound_count++] = unwrap_descriptor_heap(heaps[i]);
+    }
+    self->pc->SetDescriptorHeaps(bound_count, native.data());
+}
+
+inline void WINAPI list_set_compute_root_signature(CommandListProxy* self, ID3D12RootSignature* root) {
+    self->pc->SetComputeRootSignature(root);
+}
+
+inline void WINAPI list_set_graphics_root_signature(CommandListProxy* self, ID3D12RootSignature* root) {
+    self->pc->SetGraphicsRootSignature(root);
+}
+
+inline void WINAPI list_set_compute_root_descriptor_table(CommandListProxy* self, UINT index,
+                                                           D3D12_GPU_DESCRIPTOR_HANDLE handle) {
+    self->pc->SetComputeRootDescriptorTable(index, {translate_gpu(handle.ptr)});
+}
+
+inline void WINAPI list_set_graphics_root_descriptor_table(CommandListProxy* self, UINT index,
+                                                            D3D12_GPU_DESCRIPTOR_HANDLE handle) {
+    self->pc->SetGraphicsRootDescriptorTable(index, {translate_gpu(handle.ptr)});
+}
+
+inline HRESULT translate_guest_buffer_read(CommandListProxy* self, D3D12_GPU_VIRTUAL_ADDRESS& address,
+                                            UINT64 bytes) {
+    if (!self->owner) return S_FALSE;
+    auto* device = static_cast<ID3D12Device*>(self->owner->pc);
+    const auto hr = self->owner->guest_buffers.translate_read(device, address, bytes);
+    static std::atomic<unsigned> warnings{0};
+    if (FAILED(hr) && warnings.fetch_add(1, std::memory_order_relaxed) < 16) {
+        xbgtasix::logf("[d3d12_xs] Xbox buffer address 0x%llx: import failed hr=0x%08lx",
+                       static_cast<unsigned long long>(address), static_cast<unsigned long>(hr));
+    }
+    return hr;
+}
+
+inline void WINAPI list_set_graphics_root_srv(CommandListProxy* self, UINT index,
+                                              D3D12_GPU_VIRTUAL_ADDRESS address) {
+    const auto guest = address;
+    // A root SRV provides an address without a length. Import its allocation
+    // and preserve the byte offset for the shader's raw/structured reads.
+    if (translate_guest_buffer_read(self, address, 1) == S_OK) {
+        static std::atomic<unsigned> traces{0};
+        if (traces.fetch_add(1, std::memory_order_relaxed) < 8) {
+            xbgtasix::logf("[d3d12_xs] Xbox graphics root SRV index=%u guest=0x%llx -> gpu=0x%llx",
+                           index, static_cast<unsigned long long>(guest),
+                           static_cast<unsigned long long>(address));
+        }
+    }
+    self->pc->SetGraphicsRootShaderResourceView(index, address);
+}
+
+inline void WINAPI list_set_depth_bounds(CommandListProxy* self, FLOAT min, FLOAT max) {
+    ID3D12GraphicsCommandList1* list = nullptr;
+    if (SUCCEEDED(self->pc->QueryInterface(IID_PPV_ARGS(&list))) && list) {
+        list->OMSetDepthBounds(min, max);
+        list->Release();
+    } else if (min != 0 || max != 1) {
+        xbgtasix::logf("[d3d12_xs] Xbox depth bounds %g..%g unavailable on the desktop list", min, max);
+    }
 }
 
 inline void WINAPI list_slot_131(CommandListProxy*, UINT reg, UINT value, UINT flags,
@@ -271,6 +362,33 @@ inline void WINAPI list_clear_rtv(CommandListProxy* self, D3D12_CPU_DESCRIPTOR_H
                                                                            num_rects, rects);
 }
 
+inline void WINAPI list_vertex_buffers_or_clear_rtv(CommandListProxy* self, UINT_PTR start_or_rtv,
+                                                     UINT_PTR count_or_color, UINT_PTR views_or_count,
+                                                     const D3D12_RECT* rects) {
+    // Xbox supplies a vertex-buffer count here. Desktop callers still pass an
+    // RGBA pointer. Keep both valid forms at their shared slot.
+    constexpr UINT limit = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+    if (count_or_color <= limit) {
+        if (start_or_rtv <= limit - count_or_color) {
+            const auto start = static_cast<UINT>(start_or_rtv);
+            const auto count = static_cast<UINT>(count_or_color);
+            const auto* views = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(views_or_count);
+            std::array<D3D12_VERTEX_BUFFER_VIEW, limit> translated{};
+            if (self->owner && views && count) {
+                std::copy_n(views, count, translated.begin());
+                for (UINT i = 0; i < count; ++i) {
+                    translate_guest_buffer_read(self, translated[i].BufferLocation, translated[i].SizeInBytes);
+                }
+                views = translated.data();
+            }
+            self->pc->IASetVertexBuffers(start, count, views);
+        }
+        return;
+    }
+    list_clear_rtv(self, {start_or_rtv}, reinterpret_cast<const FLOAT*>(count_or_color),
+                   static_cast<UINT>(views_or_count), rects);
+}
+
 inline void WINAPI list_clear_uav_uint(CommandListProxy* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu,
                                        D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource* res,
                                        const UINT values[4], UINT num_rects, const D3D12_RECT* rects) {
@@ -333,19 +451,30 @@ inline void WINAPI list_barrier7(CommandListProxy* self, UINT group_count,
 #endif
 }
 
-inline Slot command_list_slot(std::size_t n) {
+inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (n == 0) return reinterpret_cast<Slot>(&list_query_interface);
     if (n == 1) return reinterpret_cast<Slot>(&list_add_ref);
     if (n == 2) return reinterpret_cast<Slot>(&list_release);
     if (n == 9) return reinterpret_cast<Slot>(&list_close);
     if (n == 10) return reinterpret_cast<Slot>(&list_reset);
-    if (n == 28) return reinterpret_cast<Slot>(&list_set_descriptor_heaps);
     if (n == 15) return reinterpret_cast<Slot>(&list_copy_buffer_region);
+    if (n == (xbox ? 32 : 28)) return reinterpret_cast<Slot>(&list_set_descriptor_heaps);
+    if (n == (xbox ? 33 : 29)) return reinterpret_cast<Slot>(&list_set_compute_root_signature);
+    if (n == (xbox ? 34 : 30)) return reinterpret_cast<Slot>(&list_set_graphics_root_signature);
+    if (n == (xbox ? 35 : 31)) return reinterpret_cast<Slot>(&list_set_compute_root_descriptor_table);
+    if (n == (xbox ? 36 : 32)) return reinterpret_cast<Slot>(&list_set_graphics_root_descriptor_table);
+    if (xbox && n == 44) return reinterpret_cast<Slot>(&list_set_graphics_root_srv);
     if (n == 46) return reinterpret_cast<Slot>(&list_om_set_render_targets);
     if (n == 47) return reinterpret_cast<Slot>(&list_clear_dsv);
-    if (n == 48) return reinterpret_cast<Slot>(&list_clear_rtv);
+    // Xbox slot 52 is ClearRenderTargetView. Desktop slot 52 is BeginQuery.
+    if (n == 48) return xbox ? reinterpret_cast<Slot>(&list_vertex_buffers_or_clear_rtv)
+                            : reinterpret_cast<Slot>(&list_clear_rtv);
+    if (xbox && n == 52) return reinterpret_cast<Slot>(&list_clear_rtv);
     if (n == 49) return reinterpret_cast<Slot>(&list_clear_uav_uint);
     if (n == 50) return reinterpret_cast<Slot>(&list_clear_uav_float);
+    if (!xbox) return nullptr;
+    if (n == 70) return reinterpret_cast<Slot>(&list_set_depth_bounds);
+    if (n == 139) return reinterpret_cast<Slot>(&list_reset_x);
     if (n == 146) return reinterpret_cast<Slot>(&list_barrier7);
     if (n == 131) return reinterpret_cast<Slot>(&list_slot_131);
     if (n == 132) return reinterpret_cast<Slot>(&list_slot_132);
@@ -353,24 +482,32 @@ inline Slot command_list_slot(std::size_t n) {
 }
 
 template <std::size_t... N>
-std::array<Slot, sizeof...(N)> make_command_list_vtable(std::index_sequence<N...>) {
+std::array<Slot, sizeof...(N)> make_command_list_vtable(bool xbox, std::index_sequence<N...>) {
     // 高位槽不转发（PC vtable 没有），低位按 C 透传
     std::array<Slot, sizeof...(N)> v{
         ((N < 80) ? reinterpret_cast<Slot>(&forward_list_slot<N>)
                   : reinterpret_cast<Slot>(&list_extension_stub<N>))...};
-    ((v[N] = command_list_slot(N) ? command_list_slot(N) : v[N]), ...);
+    ((v[N] = command_list_slot(N, xbox) ? command_list_slot(N, xbox) : v[N]), ...);
     return v;
 }
 
-inline const std::array<Slot, kCommandListSlots>& command_list_vtable() {
-    static const auto vtable = make_command_list_vtable(
+inline const std::array<Slot, kCommandListSlots>& command_list_vtable(bool xbox = true) {
+    static const auto xbox_vtable = make_command_list_vtable(true,
         std::make_index_sequence<kCommandListSlots>{});
-    return vtable;
+    static const auto desktop_vtable = make_command_list_vtable(false,
+        std::make_index_sequence<kCommandListSlots>{});
+    return xbox ? xbox_vtable : desktop_vtable;
 }
 
-inline void* wrap_command_list(ID3D12GraphicsCommandList* owned_pc_ref) {
-    auto* proxy = new (std::nothrow) CommandListProxy{command_list_vtable().data(), owned_pc_ref};
-    if (!proxy) owned_pc_ref->Release();
+inline void* wrap_command_list(ID3D12GraphicsCommandList* owned_pc_ref, bool xbox = true,
+                               DeviceProxy* owner = nullptr) {
+    auto* proxy = new (std::nothrow) CommandListProxy{{command_list_vtable(xbox).data()}, owned_pc_ref};
+    if (proxy) {
+        proxy->owner = owner;
+        if (owner) add_ref(owner);
+    } else {
+        owned_pc_ref->Release();
+    }
     return proxy;
 }
 
@@ -378,7 +515,7 @@ inline bool is_command_list_proxy(ID3D12CommandList* list) {
     if (!list) return false;
     const Slot* vtable = nullptr;
     std::memcpy(&vtable, list, sizeof(vtable));
-    return vtable == command_list_vtable().data();
+    return vtable == command_list_vtable(true).data() || vtable == command_list_vtable(false).data();
 }
 
 inline ID3D12CommandList* unwrap_command_list(ID3D12CommandList* list) {
