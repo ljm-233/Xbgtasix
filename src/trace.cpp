@@ -144,11 +144,17 @@ static int console_color_mode() {
     if (cached >= 0) return cached;
     cached = 0;
     char off[8] = {0};
-    if (GetEnvironmentVariableA("NO_COLOR", off, sizeof(off)) > 0 ||
-        GetEnvironmentVariableA("XBGTASIX_NO_COLOR", off, sizeof(off)) > 0) {
-        return cached;
+    // 强制开关优先：不少环境（kitty+fish 之类）会导出 NO_COLOR=1，
+    // 只按"存在性"判断会让人以为着色没生效。
+    const bool forced = GetEnvironmentVariableA("CLICOLOR_FORCE", off, sizeof(off)) > 0 &&
+                        off[0] == '1';
+    if (!forced) {
+        if (GetEnvironmentVariableA("NO_COLOR", off, sizeof(off)) > 0 ||
+            GetEnvironmentVariableA("XBGTASIX_NO_COLOR", off, sizeof(off)) > 0) {
+            return cached;
+        }
+        if (!_isatty(_fileno(stderr))) return cached;
     }
-    if (!_isatty(_fileno(stderr))) return cached;
     HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
     DWORD mode = 0;
     if (!h || !GetConsoleMode(h, &mode)) return cached;
