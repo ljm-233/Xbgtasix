@@ -29,14 +29,27 @@ command -v "$CXX" >/dev/null || {
   echo "  Debian: sudo apt install g++-mingw-w64-x86-64"
   exit 1
 }
-[ -f "$GDK_INC/XTaskQueue.h" ] || {
-  echo "找不到 GDK 头文件: $GDK_INC"
-  echo "  先跑: python tools/fetch_gdk.py --out ../gdk"
-  exit 1
-}
+# ONLY=xapu 之类：只编指定模块时不需要 GDK（音频回归就只需要 xapu）。
+ONLY=${ONLY:-}
+NEEDS_GDK=1
+if [ -n "$ONLY" ]; then
+  NEEDS_GDK=0
+  case ",$ONLY," in
+    *,d3d12_xs,*|*,xgameruntime,*) NEEDS_GDK=1 ;;
+  esac
+fi
+if [ "$NEEDS_GDK" = 1 ]; then
+  [ -f "$GDK_INC/XTaskQueue.h" ] || {
+    echo "找不到 GDK 头文件: $GDK_INC"
+    echo "  先跑: python tools/fetch_gdk.py --out ../gdk"
+    echo "  只编不需要 GDK 的模块：ONLY=xapu ./tools/build_linux_cross.sh"
+    exit 1
+  }
+fi
 
 # Linux 文件系统区分大小写，而 GDK 头里有大小写不一致的 include
 # （实测：文件叫 grdk.h，XGameRuntime.h 里写 "GRDK.h"）。补别名，否则只有 Linux 编不过。
+if [ "$NEEDS_GDK" = 1 ]; then
 PYTHONIOENCODING=utf-8 python - "$GDK_INC" <<'PYEOF'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("fg", "tools/fetch_gdk.py")
@@ -46,19 +59,28 @@ n = m.case_alias_fix(sys.argv[1])
 if n:
     print("大小写别名: 补了 %d 个" % n)
 PYEOF
+fi
 
 mkdir -p "$OUT"
 FLAGS=(-std=c++20 -O2 -D_WIN32_WINNT=0x0A00 -DNOMINMAX -DWIN32_LEAN_AND_MEAN
        -Iinclude -I"$GDK_INC" -static)
 fail=0
 
+if [ -z "$ONLY" ] || [[ ",$ONLY," == *",xmem,"* ]]; then
 echo "== 编译 xmem.dll"
 "$CXX" "${FLAGS[@]}" -shared src/xmem/xmem.cpp src/fstrace/fstrace.cpp \
     src/fstrace/drives.cpp src/host_stall/host_stall.cpp src/trace.cpp \
     -o "$OUT/xmem.dll" -Wl,--out-implib,"$OUT/libxmem.dll.a" || fail=1
 
+fi
 echo "== 编译 5 个主机硬件抽象层 DLL"
 for m in AcpHal xapu chad xg_xs XCRDAPI; do
+  if [ -n "$ONLY" ]; then
+    case ",$ONLY," in
+      *",$m,"*) ;;
+      *) continue ;;
+    esac
+  fi
   case "$m" in
     AcpHal)   syms="AcpHalCreate AcpHalAllocateShapeContexts AcpHalReleaseShapeContexts ApuAlloc ApuCreateHeap ApuFree ApuIsVirtualAddressValid ApuMapApuAddress ApuMapVirtualAddress" ;;
     xapu)     syms="XApuConnect XApuDisconnect XApuEnqueueCommand XApuDequeueResult XApuGetResultCount" ;;
@@ -87,11 +109,14 @@ for m in AcpHal xapu chad xg_xs XCRDAPI; do
       -o "$OUT/$m.dll" -Wl,--out-implib,"$OUT/lib$m.dll.a" || fail=1
 done
 
+if [ -z "$ONLY" ] || [[ ",$ONLY," == *",d3d12_xs,"* ]]; then
 echo "== 编译 d3d12_xs.dll"
 "$CXX" "${FLAGS[@]}" -shared src/d3d12_xs/d3d12_xs.cpp src/trace.cpp \
     src/d3d12_xs/forward.def -ldxgi -ldxguid \
     -o "$OUT/d3d12_xs.dll" -Wl,--out-implib,"$OUT/libd3d12_xs.dll.a" || fail=1
+fi
 
+if [ "$NEEDS_GDK" = 1 ]; then
 echo "== 编译 xgameruntime.dll（手写 + 生成桩 + GUID 数据）"
 GDK_LIB=$(dirname "$GDK_INC")/lib/xgameruntime.lib
 if [ ! -f "$GDK_LIB" ]; then
@@ -121,6 +146,7 @@ else
       -o "$OUT/xgameruntime.dll" -Wl,--out-implib,"$OUT/libxgameruntime.dll.a" || fail=1
 fi
 
+fi
 echo
 echo "== 产物"
 ls -la "$OUT"/*.dll 2>/dev/null | awk '{printf "  %.2f MB  %s\n", $5/1048576, $9}'

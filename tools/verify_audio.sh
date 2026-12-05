@@ -56,7 +56,9 @@ if [ "$REUSE" = 1 ] && [ -f "$OUT/xapu.dll" ]; then
   say "复用已有 shim：$OUT/xapu.dll"
 else
   say "交叉编译 shim（xapu 带 opus）"
-  CXX="$CXX" GDK_INC="$GDK_INC" OUT="$OUT" OPUS_DIR="$OPUS_DIR" \
+  # ONLY=xapu：音频回归只用到 xapu.dll，不该为了它去拉 GDK
+  # （CI 的 audio job 没有 GDK，之前就是卡在这里失败的）
+  CXX="$CXX" GDK_INC="$GDK_INC" OUT="$OUT" OPUS_DIR="$OPUS_DIR" ONLY=xapu \
     bash "$HERE/tools/build_linux_cross.sh" >/tmp/verify_audio_shims.log 2>&1 \
     || { tail -20 /tmp/verify_audio_shims.log >&2; die "shim 编译失败"; }
   [ -f "$OUT/xapu.dll" ] || die "没有产出 $OUT/xapu.dll"
