@@ -340,13 +340,14 @@ inline void WINAPI list_om_set_render_targets(CommandListProxy* self, UINT count
                                               const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
                                               BOOL single_handle,
                                               const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
-    D3D12_CPU_DESCRIPTOR_HANDLE local[8]{};
-    const UINT n = count < 8 ? count : 8;
+    D3D12_CPU_DESCRIPTOR_HANDLE local[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    if (count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (count && !rtvs)) return;
+    const UINT handle_count = single_handle && count ? 1 : count;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_t{};
-    for (UINT i = 0; i < n; ++i) local[i] = translate_cpu(rtvs[i]);
+    for (UINT i = 0; i < handle_count; ++i) local[i] = translate_cpu(rtvs[i]);
     if (dsv) dsv_t = translate_cpu(*dsv);
     static_cast<ID3D12GraphicsCommandList*>(self->pc)
-        ->OMSetRenderTargets(count, n ? local : nullptr, single_handle, dsv ? &dsv_t : nullptr);
+        ->OMSetRenderTargets(count, count ? local : nullptr, single_handle, dsv ? &dsv_t : nullptr);
 }
 
 inline void WINAPI list_clear_dsv(CommandListProxy* self, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
@@ -360,6 +361,16 @@ inline void WINAPI list_clear_rtv(CommandListProxy* self, D3D12_CPU_DESCRIPTOR_H
                                   const FLOAT color[4], UINT num_rects, const D3D12_RECT* rects) {
     static_cast<ID3D12GraphicsCommandList*>(self->pc)->ClearRenderTargetView(translate_cpu(rtv), color,
                                                                            num_rects, rects);
+}
+
+inline void WINAPI list_set_index_buffer(CommandListProxy* self, const D3D12_INDEX_BUFFER_VIEW* view) {
+    if (!view) {
+        self->pc->IASetIndexBuffer(nullptr);
+        return;
+    }
+    auto native_view = *view;
+    translate_guest_buffer_read(self, native_view.BufferLocation, native_view.SizeInBytes);
+    self->pc->IASetIndexBuffer(&native_view);
 }
 
 inline void WINAPI list_vertex_buffers_or_clear_rtv(CommandListProxy* self, UINT_PTR start_or_rtv,
@@ -451,34 +462,25 @@ inline void WINAPI list_barrier7(CommandListProxy* self, UINT group_count,
 #endif
 }
 
-// 主机 70..77 全是 XDK 专有方法，桌面同号是另一批 API：
-//   70 Write32BitValueBottomOfPipeX   / 桌面 InitializeMetaCommand
-//   71 Write64BitValueBottomOfPipeX   / 桌面 ExecuteMetaCommand
-//   72 Wait32BitValueX                / 桌面 BuildRaytracingAccelerationStructure
-//   73 Wait64BitValueX                / 桌面 EmitRaytracingAccelerationStructurePostbuildInfo
-//   74 SetPixelShaderDepthForceZOrderX/ 桌面 CopyRaytracingAccelerationStructure
-//   75 ExecuteIndirectBundleX         / 桌面 SetPipelineState1
-//   76 SetupOrderedAppendCounterX     / 桌面 DispatchRays
-//   77 WriteGDSX                      / 桌面 RSSetShadingRate
-// 同号转发会让"等一个值"变成"拷贝光线追踪加速结构"，实测每帧一条
-// `Invalid src address #7 for RTAS copy`。这里全部拦下：记录参数、不转桌面。
-// ponytail: 写/等语义暂时退化为 no-op（帧同步靠 fence），要真同步再补 GPU 侧写值。
+// These Xbox GPU operations still need host implementations. In particular,
+// forwarding Xbox Wait64BitValueX (74) to desktop slot 74 invokes an RTAS copy.
 template <std::size_t N>
-inline void WINAPI list_xbox_only_stub(CommandListProxy* self, uintptr_t a1 = 0, uintptr_t a2 = 0,
+inline void WINAPI list_xbox_only_stub(CommandListProxy*, uintptr_t a1 = 0, uintptr_t a2 = 0,
                                        uintptr_t a3 = 0, uintptr_t a4 = 0) {
-    static const char* const kName[] = {"Write32BitValueBottomOfPipeX", "Write64BitValueBottomOfPipeX",
-                                        "Wait32BitValueX", "Wait64BitValueX",
-                                        "SetPixelShaderDepthForceZOrderX", "ExecuteIndirectBundleX",
-                                        "SetupOrderedAppendCounterX", "WriteGDSX"};
-    static std::atomic<int> budget[8]{};
-    const int idx = static_cast<int>(N) - 70;
-    if (idx >= 0 && idx < 8 && budget[idx].fetch_add(1, std::memory_order_relaxed) < 4) {
+    constexpr const char* names[]{
+        "FlushPipelineX", "OMSetDepthBoundsX", "Write32BitValueBottomOfPipeX",
+        "Write64BitValueBottomOfPipeX", "Wait32BitValueX", "Wait64BitValueX",
+        "SetPixelShaderDepthForceZOrderX", "ExecuteIndirectBundleX",
+        "SetupOrderedAppendCounterX", "WriteGDSX", "ReadGDSX",
+    };
+    static_assert(N >= 69 && N <= 79 && N != 70);
+    static std::atomic<unsigned> calls{0};
+    if (calls.fetch_add(1, std::memory_order_relaxed) < 4) {
         xbgtasix::logf("[d3d12_xs] 槽%zu %s a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx -> 拦下不转桌面",
-                       N, kName[idx], static_cast<unsigned long long>(a1),
+                       N, names[N - 69], static_cast<unsigned long long>(a1),
                        static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3),
                        static_cast<unsigned long long>(a4));
     }
-    (void)self;
 }
 
 inline Slot command_list_slot(std::size_t n, bool xbox) {
@@ -495,18 +497,20 @@ inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (n == (xbox ? 36 : 32)) return reinterpret_cast<Slot>(&list_set_graphics_root_descriptor_table);
     if (xbox && n == 44) return reinterpret_cast<Slot>(&list_set_graphics_root_srv);
     if (n == 46) return reinterpret_cast<Slot>(&list_om_set_render_targets);
-    if (n == 47) return reinterpret_cast<Slot>(&list_clear_dsv);
+    if (n == 47) return xbox ? reinterpret_cast<Slot>(&list_set_index_buffer)
+                            : reinterpret_cast<Slot>(&list_clear_dsv);
     // Xbox slot 52 is ClearRenderTargetView. Desktop slot 52 is BeginQuery.
     if (n == 48) return xbox ? reinterpret_cast<Slot>(&list_vertex_buffers_or_clear_rtv)
                             : reinterpret_cast<Slot>(&list_clear_rtv);
     if (xbox && n == 52) return reinterpret_cast<Slot>(&list_clear_rtv);
     if (n == 49) return reinterpret_cast<Slot>(&list_clear_uav_uint);
-    if (n == 50) return reinterpret_cast<Slot>(&list_clear_uav_float);
+    // game+0x333311 binds RTVs in the Xbox ABI; the desktop slot is a UAV clear.
+    if (n == 50) return xbox ? reinterpret_cast<Slot>(&list_om_set_render_targets)
+                            : reinterpret_cast<Slot>(&list_clear_uav_float);
     if (!xbox) return nullptr;
-    // 官方表：69 = OMSetDepthBoundsX，70 = Write32BitValueBottomOfPipeX。
-    // 以前 70 接的是 depth bounds（差一格），顺手按表改正。
-    if (n == 69) return reinterpret_cast<Slot>(&list_set_depth_bounds);
-    if (n == 70) return reinterpret_cast<Slot>(&list_xbox_only_stub<70>);
+    if (n == 69) return reinterpret_cast<Slot>(&list_xbox_only_stub<69>);
+    // game+0x33390 passes the two bounds in XMM1 and XMM2 to this slot.
+    if (n == 70) return reinterpret_cast<Slot>(&list_set_depth_bounds);
     if (n == 71) return reinterpret_cast<Slot>(&list_xbox_only_stub<71>);
     if (n == 72) return reinterpret_cast<Slot>(&list_xbox_only_stub<72>);
     if (n == 73) return reinterpret_cast<Slot>(&list_xbox_only_stub<73>);
@@ -514,6 +518,8 @@ inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (n == 75) return reinterpret_cast<Slot>(&list_xbox_only_stub<75>);
     if (n == 76) return reinterpret_cast<Slot>(&list_xbox_only_stub<76>);
     if (n == 77) return reinterpret_cast<Slot>(&list_xbox_only_stub<77>);
+    if (n == 78) return reinterpret_cast<Slot>(&list_xbox_only_stub<78>);
+    if (n == 79) return reinterpret_cast<Slot>(&list_xbox_only_stub<79>);
     if (n == 139) return reinterpret_cast<Slot>(&list_reset_x);
     if (n == 146) return reinterpret_cast<Slot>(&list_barrier7);
     if (n == 131) return reinterpret_cast<Slot>(&list_slot_131);

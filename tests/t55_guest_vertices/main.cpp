@@ -163,15 +163,21 @@ static int run(bool root_srv) {
     const D3D12_RECT rect{0, 0, 1, 1};
     const FLOAT black[]{0, 0, 0, 1};
     list->ClearRenderTargetView(rtv, black, 0, nullptr);
-    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    const abi::Slot* slots = nullptr;
+    std::memcpy(&slots, xbox.Get(), sizeof(slots));
+    constexpr UINT xbox_om_set_render_targets = 50;
+    const auto bind_targets = slots[xbox_om_set_render_targets];
+    if (bind_targets != reinterpret_cast<abi::Slot>(&abi::list_om_set_render_targets))
+        return fail("Xbox slot 50 must bind render targets");
+    reinterpret_cast<decltype(&abi::list_om_set_render_targets)>(bind_targets)(
+        reinterpret_cast<abi::CommandListProxy*>(xbox.Get()), 1, &rtv, FALSE, nullptr);
     list->RSSetViewports(1, &vp);
     list->RSSetScissorRects(1, &rect);
     list->SetGraphicsRootSignature(root.Get());
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     auto* guest_vertices = static_cast<std::byte*>(pages.get()) + 0x10020;
-    const abi::Slot* slots = nullptr;
-    std::memcpy(&slots, xbox.Get(), sizeof(slots));
+    auto* guest_indices = guest_vertices + 0x100;
     ComPtr<ID3D12Resource> baseline_srv;
     if (root_srv) {
         auto baseline_desc = readback_desc;
@@ -197,8 +203,21 @@ static int run(bool root_srv) {
                                            3 * sizeof(Vertex), sizeof(Vertex)};
         using Bind = void (WINAPI*)(void*, UINT, UINT, const D3D12_VERTEX_BUFFER_VIEW*);
         reinterpret_cast<Bind>(slots[48])(xbox.Get(), 0, 1, &view);
+        constexpr UINT xbox_ia_set_index_buffer = 47;
+        const auto bind_indices = slots[xbox_ia_set_index_buffer];
+        if (bind_indices == abi::command_list_vtable(false)[xbox_ia_set_index_buffer] ||
+            bind_indices == reinterpret_cast<abi::Slot>(&abi::forward_list_slot<xbox_ia_set_index_buffer>))
+            return fail("Xbox slot 47 must bind the index buffer");
+        auto* proxy = reinterpret_cast<abi::CommandListProxy*>(xbox.Get());
+        const D3D12_INDEX_BUFFER_VIEW indices{reinterpret_cast<UINT64>(guest_indices),
+                                              3 * sizeof(UINT16), DXGI_FORMAT_R16_UINT};
+        using BindIndices = void (WINAPI*)(abi::CommandListProxy*, const D3D12_INDEX_BUFFER_VIEW*);
+        const auto set_indices = reinterpret_cast<BindIndices>(bind_indices);
+        set_indices(proxy, nullptr);
+        set_indices(proxy, &indices);
     }
-    list->DrawInstanced(3, 1, 0, 0);
+    if (root_srv) list->DrawInstanced(3, 1, 0, 0);
+    else list->DrawIndexedInstanced(3, 1, 0, 0, 0);
 
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -215,8 +234,13 @@ static int run(bool root_srv) {
     constexpr Vertex vertices[]{{-1, -1, {color[0], color[1], color[2], color[3]}},
                                 {-1, 3, {color[0], color[1], color[2], color[3]}},
                                 {3, -1, {color[0], color[1], color[2], color[3]}}};
-    if (root_srv) std::memcpy(guest_vertices, color, sizeof(color));
-    else std::memcpy(guest_vertices, vertices, sizeof(vertices));
+    if (root_srv) {
+        std::memcpy(guest_vertices, color, sizeof(color));
+    } else {
+        constexpr UINT16 indices[]{2, 0, 1};
+        std::memcpy(guest_vertices, vertices, sizeof(vertices));
+        std::memcpy(guest_indices, indices, sizeof(indices));
+    }
     ID3D12CommandList* lists[]{list};
     queue->ExecuteCommandLists(1, lists);
     ComPtr<ID3D12Fence> fence;
@@ -236,7 +260,7 @@ static int run(bool root_srv) {
     readback->Unmap(0, &no_write);
     const bool pass = pixel == std::array<unsigned char, 4>{17, 34, 51, 255};
     std::printf("[t55] %s late-written guest %s drew RGBA8=(%u,%u,%u,%u), expected=(17,34,51,255)\n",
-                pass ? "PASS" : "FAIL", root_srv ? "root SRV" : "vertices",
+                pass ? "PASS" : "FAIL", root_srv ? "root SRV" : "vertices and indices",
                 pixel[0], pixel[1], pixel[2], pixel[3]);
     return pass ? 0 : 1;
 }
