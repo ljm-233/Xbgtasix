@@ -2,6 +2,7 @@
 #include "xbgtasix/trace.h"
 
 #include <windows.h>
+#include <io.h>
 #include <winternl.h>   // RtlCaptureStackBackTrace
 
 #include <mutex>
@@ -135,6 +136,38 @@ UnimplMode unimpl_mode() {
 
 void maybe_install_veh();   // 定义在下方
 
+// ---------------------------------------------------------------- 控制台着色
+// 只在 stderr 真的是终端时上色；写进日志文件的永远是纯文本（否则日志会混入 ESC 码）。
+// 关闭方式：NO_COLOR=1 或 XBGTASIX_NO_COLOR=1。
+static int console_color_mode() {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+    char off[8] = {0};
+    if (GetEnvironmentVariableA("NO_COLOR", off, sizeof(off)) > 0 ||
+        GetEnvironmentVariableA("XBGTASIX_NO_COLOR", off, sizeof(off)) > 0) {
+        return cached;
+    }
+    if (!_isatty(_fileno(stderr))) return cached;
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode = 0;
+    if (!h || !GetConsoleMode(h, &mode)) return cached;
+    if (!(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+        if (!SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) return cached;
+    }
+    cached = 1;
+    return cached;
+}
+
+// 按内容挑颜色：错误红、警告黄、通过绿、其余不上色（避免整屏花掉）
+static const char* console_color_for(const char* line) {
+    auto has = [line](const char* needle) { return std::strstr(line, needle) != nullptr; };
+    if (has("FATAL") || has("err:") || has("错误") || has("失败")) return "\033[31m";
+    if (has("warn") || has("fixme") || has("警告")) return "\033[33m";
+    if (has("PASS") || has("成功")) return "\033[32m";
+    return nullptr;
+}
+
 void logf(const char* fmt, ...) {
     // 第一次写日志时装异常钩子：它必须在"游戏还没调用任何 shim 初始化"时就已经就位，
     // 否则游戏在更早的位置崩溃就抓不到（实测挂在 set_game_root 上装，游戏没走到那）。
@@ -148,7 +181,10 @@ void logf(const char* fmt, ...) {
     va_end(ap);
     const size_t len = strlen(line);
 
+    const char* color = console_color_mode() ? console_color_for(line) : nullptr;
+    if (color) fwrite(color, 1, 5, stderr);
     fwrite(line, 1, len, stderr);
+    if (color) fwrite("\033[0m", 1, 4, stderr);
     fputc('\n', stderr);
     fflush(stderr);   // stderr 本来就不该在锁内 flush
 

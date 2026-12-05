@@ -6,7 +6,7 @@
 #   本脚本       → 自己 cp DLL + 直接 wine game_scarlett_master.exe，链路最短，方便手改
 #
 # 用法：
-#   ./tools/run_game.sh                  # 默认 120 秒上限
+#   ./tools/run_game.sh                  # 默认不设上限（Ctrl-C 会清理进程组）
 #   ./tools/run_game.sh --timeout 45     # 自定上限
 #   ./tools/run_game.sh --restore        # 只把 .orig 换回包里，不启动
 #   ./tools/run_game.sh --no-copy        # 不重新拷 DLL，用包里现有的
@@ -23,7 +23,7 @@ PKG=${PKG:-"$(cd "$HERE/.." && pwd)/GTA6.Xbox.v1.0.2.1-CYBERLEEK"}
 DLL_DIR=${DLL_DIR:-"$HERE/build/linux"}
 PROTON_DIR=${PROTON_DIR:-"$HOME/.local/share/proton/runners/DW-Proton Latest/files"}
 WINEPREFIX=${WINEPREFIX:-"$HOME/Games/gta6-x11"}
-TIMEOUT=120
+TIMEOUT=0                              # 0 = 不设上限（trap 已负责 Ctrl-C/关终端的清理）
 DO_COPY=1
 MODE=run
 
@@ -104,7 +104,7 @@ export XBGTASIX_PSO62_RET=${XBGTASIX_PSO62_RET:-hr}
 # ---- 启动 ------------------------------------------------------------------
 echo "== 包        $PKG"
 echo "== 前缀      $WINEPREFIX"
-echo "== 上限      ${TIMEOUT}s"
+echo "== 上限      $([ "$TIMEOUT" = 0 ] && echo 不限 || echo "${TIMEOUT}s")"
 cd "$PKG" || exit 2
 start=$(date +%s)
 

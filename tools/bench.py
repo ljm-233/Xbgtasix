@@ -53,6 +53,44 @@ FIXTURE_DIR = ROOT / "tests" / "bench_fixtures"
 SHIMS = ("AcpHal", "chad", "d3d12_xs", "xapu", "XCRDAPI", "xgameruntime", "xg_xs", "xmem")
 EXE = "game_scarlett_master.exe"
 
+# ---------------------------------------------------------------- 输出着色
+# 只在终端上上色；重定向到文件/管道时保持纯文本（避免日志里塞 ANSI 码）。
+_COLOR_ENABLED = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+_C = {
+    "red": "\033[31m", "green": "\033[32m", "yellow": "\033[33m",
+    "blue": "\033[34m", "magenta": "\033[35m", "cyan": "\033[36m",
+    "dim": "\033[2m", "bold": "\033[1m", "reset": "\033[0m",
+}
+_VERDICT_COLOR = {
+    "VALID_TIMEOUT": "green", "WITHIN_NOISE": "green", "PASS": "green",
+    "SIGNIFICANT_WORSE": "red", "FAIL": "red", "HANG": "red",
+    "HANG_WITH_RESIDUE": "red", "CRASH_MIDRUN": "red", "STARTUP_FAIL": "red",
+    "EARLY_ASSERT": "red",
+    "NOT_COMPARABLE": "yellow", "INSUFFICIENT_RUNS": "yellow",
+    "KILLED": "yellow", "EARLY_EXIT": "yellow",
+    "INVALID_NO_RENDER": "yellow", "INVALID_NO_LOG": "yellow",
+    "INVALID_SHORT_WINDOW": "yellow",
+}
+
+
+def paint(text: str) -> str:
+    """按关键词给一行上色：状态词优先，其次 == 标题行整体加粗。"""
+    if not _COLOR_ENABLED:
+        return text
+    for word, color in _VERDICT_COLOR.items():
+        if word in text:
+            return f"{_C[color]}{text}{_C['reset']}"
+    if text.startswith("=="):
+        return f"{_C['bold']}{_C['cyan']}{text}{_C['reset']}"
+    if text.strip().startswith("!!"):
+        return f"{_C['red']}{text}{_C['reset']}"
+    return text
+
+
+def emit(text: str = "", *, err: bool = False) -> None:
+    print(paint(text), file=sys.stderr if err else sys.stdout)
+
+
 PRESENT_RE = re.compile(r"DXGI Present consecutive=(\d+) size=(\d+)x(\d+) format=(\d+)")
 FATAL_RE = re.compile(r"FATAL 异常 (0x[0-9A-Fa-f]+) at (\S+)")
 ECML_RE = re.compile(r"ExecuteCommandLists")
@@ -489,7 +527,7 @@ def _selftest_units() -> list[str]:
 def cmd_selftest(args) -> int:
     cases = sorted(FIXTURE_DIR.glob("*.expected.json"))
     if not cases:
-        print(f"没有 fixture：{FIXTURE_DIR}", file=sys.stderr)
+        emit(f"没有 fixture：{FIXTURE_DIR}", err=True)
         return 2
 
     passed = failed = 0
@@ -522,26 +560,26 @@ def cmd_selftest(args) -> int:
                     problems.append(f"{field}: 期望 {want}±{tol} 实得 {have}")
         if problems:
             failed += 1
-            print(f"[FAIL] {name}: {got.get('class')}")
+            emit(f"[FAIL] {name}: {got.get('class')}")
             for p in problems:
-                print(f"       {p}")
+                emit(f"       {p}")
             if args.verbose:
-                print(f"       got={json.dumps(got, ensure_ascii=False)}")
+                emit(f"       got={json.dumps(got, ensure_ascii=False)}")
         else:
             passed += 1
             if args.verbose:
-                print(f"[PASS] {name}: {got.get('class')} {got.get('bucket', '-')}"
+                emit(f"[PASS] {name}: {got.get('class')} {got.get('bucket', '-')}"
                       f" c_last={got.get('c_last')}")
 
     bad = _selftest_units()
     for name in bad:
-        print(f"[FAIL] unit:{name}")
+        emit(f"[FAIL] unit:{name}")
     if args.verbose and not bad:
-        print(f"[PASS] unit: {UNIT_CHECKS} 条边界断言")
+        emit(f"[PASS] unit: {UNIT_CHECKS} 条边界断言")
 
     total = passed + failed
     units = "OK" if not bad else f"{len(bad)} FAIL"
-    print(f"{total} fixtures, {passed} PASS, {failed} FAIL | units {units}")
+    emit(f"{total} fixtures, {passed} PASS, {failed} FAIL | units {units}")
     return 0 if failed == 0 and not bad else 1
 
 
@@ -921,7 +959,7 @@ class RunLock:
         fcntl.flock(self.fh, fcntl.LOCK_EX)
         waited = time.monotonic() - t0
         if waited > 0.5:
-            print(f"== 等待另一个基准进程释放锁 {waited:.1f}s")
+            emit(f"== 等待另一个基准进程释放锁 {waited:.1f}s")
         self.fh.write(f"{os.getpid()} {time.time():.3f}\n")
         self.fh.flush()
         return self
@@ -999,7 +1037,7 @@ def _cleanup(prefix: Path, proton_dir: Path, kill_all: bool, out_lines: list):
         out_lines.append(f"SCOPED {p} {comm} {cmd}")
     for p, comm, cmd in everyone:
         out_lines.append(f"GLOBAL {p} {comm} {cmd}")
-        print(f"!! 仍有残留进程 {p} {comm}（--kill-all 可强杀）", file=sys.stderr)
+        emit(f"!! 仍有残留进程 {p} {comm}（--kill-all 可强杀）", err=True)
     return bool(scoped or everyone), scoped + everyone
 
 
@@ -1133,12 +1171,12 @@ def cmd_run(args) -> int:
 
     for what, path in (("包目录", pkg), ("游戏 exe", exe), ("wine", proton_dir / "bin" / "wine")):
         if not path.exists():
-            print(f"缺前置：{what} {path}", file=sys.stderr)
+            emit(f"缺前置：{what} {path}", err=True)
             return 2
     if not args.no_copy:
         missing = [s for s in SHIMS if not (dll_dir / f"{s}.dll").exists()]
         if missing:
-            print(f"缺 shim：{', '.join(missing)}（在 {dll_dir}）", file=sys.stderr)
+            emit(f"缺 shim：{', '.join(missing)}（在 {dll_dir}）", err=True)
             return 2
 
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1172,14 +1210,14 @@ def cmd_run(args) -> int:
     plan = args.runs
     summary_rows = []
     with RunLock():
-        print(f"== 锁定 {LOCK_FILE.relative_to(ROOT)}（串行化：第二跑会等）")
+        emit(f"== 锁定 {LOCK_FILE.relative_to(ROOT)}（串行化：第二跑会等）")
         for i in range(1, plan + 1):
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             run_id = f"{stamp}-{args.tag}-{args.cache}-r{i}"
             run_dir = RUNS_DIR / run_id
             run_dir.mkdir(parents=True, exist_ok=False)
             out_lines: list[str] = []
-            print(f"== [{i}/{plan}] {run_id}")
+            emit(f"== [{i}/{plan}] {run_id}")
 
             env = collect_env(pkg, dll_dir, proton_dir, prefix, vkd3d_cache, args.cache)
             env["wine"]["winedllpath"] = wine_env["WINEDLLPATH"]
@@ -1220,10 +1258,10 @@ def cmd_run(args) -> int:
                     env["cache"]["layer2_before"] = env["cache"]["layer2"]
                     env["cache"]["layer2"] = _cache_state(pkg)
                     out_lines.append("cold: moved " + (", ".join(moved) or "（本来就没有）"))
-                    print("   cold：搬走层② " + (", ".join(moved) or "（本来就没有）"))
+                    emit("   cold：搬走层② " + (", ".join(moved) or "（本来就没有）"))
                 elif env["cache"]["layer2"]["seed"] == "none":
                     # 声明 warm 但根本没有缓存 = 假热，两组一混就把冷热差异当成回归
-                    print("   !! cache=warm 但包里没有 vkd3d 缓存（这次其实是冷跑）",
+                    emit("   !! cache=warm 但包里没有 vkd3d 缓存（这次其实是冷跑）",
                           file=sys.stderr)
                     out_lines.append("WARN cache=warm 但层②为空")
                 log_info = _truncate_log(log_path)
@@ -1236,7 +1274,7 @@ def cmd_run(args) -> int:
             if args.dry_run:
                 out_lines.append("dry-run: 未启动")
                 (run_dir / "residue.txt").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-                print("   dry-run：只搭目录与环境，不启动")
+                emit("   dry-run：只搭目录与环境，不启动")
                 continue
 
             pre_scoped, _pre_everyone = _residue(prefix, wide=True)
@@ -1314,7 +1352,7 @@ def cmd_run(args) -> int:
             def _f(v, unit=""):
                 return "-" if v is None else f"{v}{unit}"
 
-            print(f"   rc={rc} class={summary['class']}"
+            emit(f"   rc={rc} class={summary['class']}"
                   f" bucket={_f(summary.get('bucket'))}"
                   f" c_last={_f(summary.get('c_last'))} W={_f(summary.get('W_s'), 's')}"
                   f" R={_f(summary.get('R_median'))} first={_f(summary.get('first_present_s'), 's')}"
@@ -1324,14 +1362,14 @@ def cmd_run(args) -> int:
                   + (f" watchdog={watchdog}" if watchdog else "")
                   + (" residue!" if residue_before else ""))
             if not residue_before:
-                print("   残留进程：无")
+                emit("   残留进程：无")
             time.sleep(1)
 
     bad = [r for r in summary_rows if r["class"] != "VALID_TIMEOUT"]
     if summary_rows:
-        print(f"== {len(summary_rows)} 跑：{len(summary_rows) - len(bad)} 有效 / {len(bad)} 无效")
+        emit(f"== {len(summary_rows)} 跑：{len(summary_rows) - len(bad)} 有效 / {len(bad)} 无效")
         for r in bad:
-            print(f"   !! {r['run_id']}: {r['class']}")
+            emit(f"   !! {r['run_id']}: {r['class']}")
     return 0
 
 
@@ -1361,15 +1399,15 @@ def cmd_envdiff(args) -> int:
     keys = sorted(set(fa) | set(fb))
     diffs = [k for k in keys if fa.get(k) != fb.get(k)]
     ha, hb = env_hash(ea), env_hash(eb)
-    print(f"A {a.name}  env_hash={ha}")
-    print(f"B {b.name}  env_hash={hb}")
-    print(f"忽略 volatile 键（{len(VOLATILE_PATHS)} 条）后比较 {len(keys)} 个字段")
+    emit(f"A {a.name}  env_hash={ha}")
+    emit(f"B {b.name}  env_hash={hb}")
+    emit(f"忽略 volatile 键（{len(VOLATILE_PATHS)} 条）后比较 {len(keys)} 个字段")
     for k in diffs:
-        print(f"  DIFF {k}: {fa.get(k)!r} -> {fb.get(k)!r}")
+        emit(f"  DIFF {k}: {fa.get(k)!r} -> {fb.get(k)!r}")
     if not diffs:
-        print("IDENTICAL: 两次跑的环境指纹一致")
+        emit("IDENTICAL: 两次跑的环境指纹一致")
         return 0
-    print(f"{len(diffs)} 处差异")
+    emit(f"{len(diffs)} 处差异")
     return 1
 
 
@@ -1435,58 +1473,58 @@ def cmd_compare(args) -> int:
     cand = [r for r in raw_c if r["class"] == "VALID_TIMEOUT" and not r.get("degraded")]
     dropped = [r for r in (raw_b + raw_c) if r.get("degraded")]
     if dropped:
-        print(f"排除 {len(dropped)} 个 degraded 跑："
+        emit(f"排除 {len(dropped)} 个 degraded 跑："
               + ", ".join(f"{r['run_id']}({'+'.join(r.get('degraded_reasons') or [])})"
                           for r in dropped))
     if not base:
-        print(f"VERDICT: INSUFFICIENT_RUNS（{tag} 没有 VALID_TIMEOUT 的跑）")
+        emit(f"VERDICT: INSUFFICIENT_RUNS（{tag} 没有 VALID_TIMEOUT 的跑）")
         return 1
 
     hb = {r.get("env_hash") for r in base}
     hc = {r.get("env_hash") for r in cand} if cand else hb
     if len(hb | hc) > 1:
-        print(f"VERDICT: NOT_COMPARABLE（env_hash {sorted(hb)} vs {sorted(hc)}）")
+        emit(f"VERDICT: NOT_COMPARABLE（env_hash {sorted(hb)} vs {sorted(hc)}）")
         return 1
 
     vb = _metric(base, metric)
     sb = _stats(vb)
     if not sb:
-        print(f"VERDICT: INSUFFICIENT_RUNS（{metric} 没有数值）")
+        emit(f"VERDICT: INSUFFICIENT_RUNS（{metric} 没有数值）")
         return 1
     nf = _aa_noise(vb)
     mad_term = 3 * 1.4826 * sb["mad"] / sb["median"] if sb["median"] else 0.0
     thr = max([args.min_delta, mad_term] + ([nf] if nf is not None else []))
 
-    print(f"metric={metric} baseline={tag} n={sb['n']}")
-    print(f"  baseline  median={sb['median']:.3f} MAD={sb['mad']:.3f} "
+    emit(f"metric={metric} baseline={tag} n={sb['n']}")
+    emit(f"  baseline  median={sb['median']:.3f} MAD={sb['mad']:.3f} "
           f"min={sb['min']:.3f} max={sb['max']:.3f}")
-    print(f"  阈值 = max(min_delta={args.min_delta:.2f}, 3*1.4826*MAD/med={mad_term:.3f},"
+    emit(f"  阈值 = max(min_delta={args.min_delta:.2f}, 3*1.4826*MAD/med={mad_term:.3f},"
           f" A/A噪声底={'-' if nf is None else f'{nf:.3f}'}) = {thr:.3f}")
     if not cand:
         if nf is None:
-            print(f"  A/A 自比：n={sb['n']}，对半分没有统计意义")
-            print("VERDICT: INSUFFICIENT_RUNS（估噪声底至少要 4 个有效跑）")
+            emit(f"  A/A 自比：n={sb['n']}，对半分没有统计意义")
+            emit("VERDICT: INSUFFICIENT_RUNS（估噪声底至少要 4 个有效跑）")
             return 1
-        print(f"  A/A 自比：噪声底 {nf:.1%}")
-        print("VERDICT: WITHIN_NOISE" if nf <= args.min_delta else "VERDICT: NOISY_HOST")
+        emit(f"  A/A 自比：噪声底 {nf:.1%}")
+        emit("VERDICT: WITHIN_NOISE" if nf <= args.min_delta else "VERDICT: NOISY_HOST")
         return 0
 
     vc = _metric(cand, metric)
     sc = _stats(vc)
-    print(f"  candidate median={sc['median']:.3f} MAD={sc['mad']:.3f} "
+    emit(f"  candidate median={sc['median']:.3f} MAD={sc['mad']:.3f} "
           f"min={sc['min']:.3f} max={sc['max']:.3f} n={sc['n']}")
     if sc["n"] < 2 or sb["n"] < 2:
-        print("VERDICT: INSUFFICIENT_RUNS（每组至少 2 跑）")
+        emit("VERDICT: INSUFFICIENT_RUNS（每组至少 2 跑）")
         return 1
     delta = (sb["median"] - sc["median"]) / sb["median"]
-    print(f"  变化 {delta:+.1%}（正=变差）")
+    emit(f"  变化 {delta:+.1%}（正=变差）")
     if delta > thr:
-        print("VERDICT: SIGNIFICANT_WORSE")
+        emit("VERDICT: SIGNIFICANT_WORSE")
         return 1
     if delta < -thr:
-        print("VERDICT: SIGNIFICANT_BETTER")
+        emit("VERDICT: SIGNIFICANT_BETTER")
         return 0
-    print("VERDICT: WITHIN_NOISE")
+    emit("VERDICT: WITHIN_NOISE")
     return 0
 
 
@@ -1556,7 +1594,7 @@ def main(argv=None) -> int:
     if getattr(args, "cold", False):
         args.cache = "cold"
     if args.cmd == "compare" and not args.tag and not (args.baseline and args.candidate):
-        print("compare 需要 --baseline 与 --candidate，或单独的 --tag", file=sys.stderr)
+        emit("compare 需要 --baseline 与 --candidate，或单独的 --tag", err=True)
         return 2
     return args.func(args)
 
