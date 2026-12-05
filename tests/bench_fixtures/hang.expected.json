@@ -7,6 +7,9 @@
     "log_present_lines": 3,
     "log_c_last": 240,
     "sources_agree": true,
-    "dt_last_s": 12.0
+    "dt_last_s": 12.0,
+    "degraded": false,
+    "degraded_reasons": [],
+    "pso62_reuse": 0
   }
 }

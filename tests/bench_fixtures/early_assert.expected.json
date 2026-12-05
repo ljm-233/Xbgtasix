@@ -7,6 +7,9 @@
     "log_present_lines": 0,
     "log_c_last": null,
     "sources_agree": true,
-    "fatal_lines": 1
+    "fatal_lines": 1,
+    "degraded": false,
+    "degraded_reasons": [],
+    "pso62_reuse": 0
   }
 }

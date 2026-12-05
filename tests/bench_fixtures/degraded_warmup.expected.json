@@ -1,0 +1,23 @@
+{
+  "rc": 124,
+  "end_us": 13150000,
+  "expect": {
+    "class": "VALID_TIMEOUT",
+    "c_last": 240,
+    "F": 239,
+    "degraded": true,
+    "degraded_reasons": [
+      "warmup_not_settled"
+    ],
+    "pso62_reuse": 2,
+    "R_first": 14.88,
+    "R_median": 30.0,
+    "bucket": "30",
+    "present_events": 3,
+    "resets": 0,
+    "log_present_lines": 3,
+    "log_c_last": 240,
+    "sources_agree": true,
+    "W_s": 12.0
+  }
+}

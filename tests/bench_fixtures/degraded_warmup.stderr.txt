@@ -1,0 +1,7 @@
+1000000 [xbgtasix] 已安装异常钩子（XBGTASIX_VEH=1）
+2000000 [d3d12_xs] 槽62 #3 带 ISG1/OSG1（图形 shader）-> 复用上一个 PSO 0000000070000000
+3000000 [d3d12_xs] 槽62 #4 带 ISG1/OSG1（图形 shader）-> 复用上一个 PSO 0000000070000000
+1000000 [d3d12_xs] DXGI Present consecutive=1 size=3840x2160 format=28
+9000000 [d3d12_xs] DXGI Present consecutive=120 size=3840x2160 format=28
+13000000 [d3d12_xs] DXGI Present consecutive=240 size=3840x2160 format=28
+13100000 [xbgtasix] 进程退出

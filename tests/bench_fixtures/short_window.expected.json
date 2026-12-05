@@ -8,6 +8,9 @@
     "resets": 0,
     "log_present_lines": 2,
     "log_c_last": 120,
-    "sources_agree": true
+    "sources_agree": true,
+    "degraded": false,
+    "degraded_reasons": [],
+    "pso62_reuse": 0
   }
 }

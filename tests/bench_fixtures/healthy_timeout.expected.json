@@ -15,6 +15,9 @@
     "log_c_last": 600,
     "sources_agree": true,
     "fatal_lines": 0,
-    "W_s": 19.966
+    "W_s": 19.966,
+    "degraded": false,
+    "degraded_reasons": [],
+    "pso62_reuse": 0
   }
 }

@@ -85,8 +85,9 @@ VOLATILE_PATHS = {
     "run.watchdog", "run.rc", "run.cmd_file",
     "run.log.inode", "run.log.size", "run.log.mtime", "run.log.b0", "run.log.b1",
     "gpu.sm_clock_mhz", "gpu.mem_clock_mhz", "gpu.temp_c", "gpu.power_w",
-    "gpu.pstate", "gpu.util_pct",
-    "cache.host", "cache.package",
+    "gpu.pstate", "gpu.util_pct", "gpu.throttle_mask", "gpu.throttle_active",
+    "cache.layer2.files", "cache.layer2.bytes", "cache.layer2.mtime",
+    "cache.layer2.sha256", "cache.observed", "cache.layer2_before", "cache.layer2_after",
     "disk.free_bytes",
     "staged_ok", "dlls.staged_mismatch", "wine.wineserver_pids",
 }
@@ -241,6 +242,18 @@ def metrics(pres, end_us):
     med = statistics.median(rates) if rates else rate
     mad = statistics.median([abs(r - med) for r in rates]) if rates else 0.0
 
+    # 首末段单独算：第一段是 c=1 -> c=120，只有 **119** 帧，进不了上面那个
+    # "恰好 120 帧" 的分母；可它偏偏是预热最明显的一段（着色器编译/升频都在这儿），
+    # 所以按实际帧数算成 R_first，作为 degraded 的 warmup_not_settled 依据。
+    def _seg_rate(a, b):
+        dt = (b[0] - a[0]) / 1_000_000
+        gap = b[1] - a[1]
+        return gap / dt if dt > 0 and gap > 0 else None
+
+    r_first = _seg_rate(pres[0], pres[1])
+    r_last = _seg_rate(pres[-2], pres[-1])
+    first_seg_s = (pres[1][0] - pres[0][0]) / 1_000_000 if len(pres) > 1 else None
+
     return {
         "c_first": c_first,
         "c_last": c_last,
@@ -250,6 +263,9 @@ def metrics(pres, end_us):
         "R_median": round(med, 2),
         "R_MAD": round(mad, 2),
         "R_intervals": len(rates),
+        "R_first": round(r_first, 2) if r_first else None,
+        "R_last": round(r_last, 2) if r_last else None,
+        "t_first_seg_s": round(first_seg_s, 3) if first_seg_s else None,
         "bucket": bucket_of(med),
         "dt_last_s": round((end_us - t_last) / 1e6, 3) if end_us else None,
     }
@@ -267,6 +283,43 @@ def bucket_of(rate: float) -> str:
     if rate >= 8:
         return "10"
     return "<10"
+
+
+PSO62_REUSE_RE = re.compile(r"槽62 .*复用上一个 PSO")
+
+
+def degraded_reasons(res: dict, cache_written: bool = False) -> list[str]:
+    """把"这次跑的数字不可用于 A/B"的理由全列出来（空 = 可用于对比）。
+
+    只收**可观测**的东西。特别地：**不用**"槽62 复用上一个 PSO"的次数 ——
+    那是图形字节码被塞进 compute PSO 槽时的正确性兜底（part03_queue_device.inc:1250），
+    每次跑启动阶段都会命中，拿它当降级信号会把 100% 的跑判成 degraded。
+    它的次数只作为 pso62_reuse 记录，不参与判定。
+    """
+    why = []
+    if res.get("resets"):
+        why.append("present_reset")
+    if res.get("sources_agree") is False:
+        why.append("log_stderr_mismatch")
+    if res.get("log_scan_truncated"):
+        why.append("log_scan_truncated")
+    # 预热判据：光"首段比中位数慢"不够 —— 实测首次 Present 之后速率会从 24 爬到 48，
+    # 但中位数（48）已经落在稳态上，这种跑完全可比，判 degraded 就是误伤。
+    # 只有下面两种才算真没安定：
+    #   a) 到窗口末尾还在爬（R_last > 1.3*R_median）；
+    #   b) 预热段自己就吃掉窗口的 60% 以上。
+    r_first, r_med, r_last = res.get("R_first"), res.get("R_median"), res.get("R_last")
+    if r_first and r_med and r_first < 0.6 * r_med:
+        seg, win = res.get("t_first_seg_s"), res.get("W_s")
+        still_ramping = r_last is not None and r_last > 1.3 * r_med
+        mostly_warmup = bool(seg and win and seg / win > 0.6)
+        if still_ramping or mostly_warmup:
+            why.append("warmup_not_settled")
+    if cache_written:
+        why.append("cache_written")           # 这次跑写了新缓存 -> 下一次的底不一样了
+    if res.get("gpu_throttle"):
+        why.append("gpu_throttle")
+    return why
 
 
 def classify(rc, pres, end_us, residue=False, fatal=None, import_fail=False, log_size=0):
@@ -304,7 +357,8 @@ def classify(rc, pres, end_us, residue=False, fatal=None, import_fail=False, log
 
 
 def analyse(stderr_ts: Path, log: Path, rc: int, b0: int = 0, b1: int | None = None,
-            end_us: int | None = None, residue: bool = False) -> dict:
+            end_us: int | None = None, residue: bool = False, t0_us: int | None = None,
+            cache_written: bool = False, gpu_throttle: bool = False) -> dict:
     events = parse_stderr_ts(stderr_ts)
     scan = log_scan(log, b0, b1)
     pres_all = present_events(events)
@@ -325,8 +379,14 @@ def analyse(stderr_ts: Path, log: Path, rc: int, b0: int = 0, b1: int | None = N
     if cls == "VALID_TIMEOUT" and m is None:
         cls = "INVALID_SHORT_WINDOW"       # 有呈现但窗口不成立：不许冒充有效跑
 
+    first_us = pres_all[0][0] if pres_all else None
     out = {
         "class": cls,
+        "first_present_s": round((first_us - t0_us) / 1e6, 3)
+        if (first_us is not None and t0_us) else None,
+        "pso62_reuse": sum(1 for _, ln in events if PSO62_REUSE_RE.search(ln)),
+        "gpu_throttle": gpu_throttle,
+        "cache_written": cache_written,
         "present_events": len(pres_all),
         "present_reset": resets > 0,
         "resets": resets,
@@ -344,6 +404,9 @@ def analyse(stderr_ts: Path, log: Path, rc: int, b0: int = 0, b1: int | None = N
     }
     if m:
         out.update(m)
+    reasons = degraded_reasons(out, cache_written=cache_written)
+    out["degraded"] = bool(reasons)
+    out["degraded_reasons"] = reasons
     return out
 
 
@@ -351,8 +414,10 @@ def analyse(stderr_ts: Path, log: Path, rc: int, b0: int = 0, b1: int | None = N
 # 自检
 # ---------------------------------------------------------------------------
 COMPARE_FIELDS = ("class", "c_last", "F", "bucket", "present_events", "resets",
-                  "log_present_lines", "log_c_last", "sources_agree")
-NUMERIC_FIELDS = {"R_total": 0.6, "R_median": 0.6, "R_MAD": 1.0, "W_s": 0.01, "dt_last_s": 0.01}
+                  "log_present_lines", "log_c_last", "sources_agree",
+                  "degraded", "degraded_reasons", "pso62_reuse", "cache_written")
+NUMERIC_FIELDS = {"R_total": 0.6, "R_median": 0.6, "R_MAD": 1.0, "W_s": 0.01,
+                  "dt_last_s": 0.01, "R_first": 0.6, "first_present_s": 0.01}
 UNIT_CHECKS = 0
 
 
@@ -388,6 +453,26 @@ def _selftest_units() -> list[str]:
     # 行粘连要切开，切完还要能认出 Present
     parts = _deglue("[xmem] a[d3d12_xs] DXGI Present consecutive=120 size=1x1 format=28")
     ck("deglue", len(parts) == 2 and any(PRESENT_RE.search(p) for p in parts))
+    # degraded：只认可观测信号；"槽62 复用"单凭自己**不许**降级
+    clean = {"resets": 0, "sources_agree": True, "log_scan_truncated": False,
+             "R_first": 30.0, "R_median": 30.0, "R_last": 30.0,
+             "t_first_seg_s": 4.0, "W_s": 20.0, "pso62_reuse": 0}
+    ck("deg_clean", degraded_reasons(clean) == [])
+    ck("deg_reset", "present_reset" in degraded_reasons({**clean, "resets": 1}))
+    ck("deg_warmup_ramp", "warmup_not_settled" in degraded_reasons(
+        {**clean, "R_first": 15.0, "R_last": 60.0}))
+    ck("deg_warmup_long", "warmup_not_settled" in degraded_reasons(
+        {**clean, "R_first": 15.0, "t_first_seg_s": 8.0, "W_s": 12.0}))
+    # 首段慢但窗口末段已稳态、预热只占 28%：不判降级（真机上就是这种形状）
+    ck("deg_warmup_ok", degraded_reasons(
+        {**clean, "R_first": 24.33, "R_median": 48.0, "R_last": 48.73,
+         "t_first_seg_s": 4.89, "W_s": 17.47}) == [])
+    ck("deg_cache", "cache_written" in degraded_reasons(clean, cache_written=True))
+    ck("deg_throttle", "gpu_throttle" in degraded_reasons({**clean, "gpu_throttle": True}))
+    ck("deg_mismatch",
+       "log_stderr_mismatch" in degraded_reasons({**clean, "sources_agree": False}))
+    ck("deg_pso62_ignored", degraded_reasons({**clean, "pso62_reuse": 99}) == [])
+
     # 字节窗口：b0 恰好落在行中间时要丢掉那半行，落在行首时不能丢
     import tempfile
     with tempfile.TemporaryDirectory() as td:
@@ -518,7 +603,8 @@ def _nvidia_smi(fields: str) -> str:
 
 def _gpu_info() -> dict:
     info = {"name": "", "driver": "", "sm_clock_mhz": None, "mem_clock_mhz": None,
-            "pstate": "", "temp_c": None, "power_w": None, "util_pct": None}
+            "pstate": "", "temp_c": None, "power_w": None, "util_pct": None,
+            "throttle_mask": None, "throttle_active": None}
     line = _nvidia_smi("name,driver_version")
     if line:
         parts = [p.strip() for p in line.split(",")]
@@ -533,6 +619,12 @@ def _gpu_info() -> dict:
                 info.update({"sm_clock_mhz": num(p[0]), "mem_clock_mhz": num(p[1]),
                              "pstate": p[2], "temp_c": num(p[3]), "power_w": num(p[4]),
                              "util_pct": num(p[5])})
+        thr = _nvidia_smi("clocks_throttle_reasons.active")
+        if thr.startswith("0x"):
+            mask = int(thr, 16)
+            info["throttle_mask"] = thr
+            # bit 0x400 = GpuIdle（闲时掉频是正常的），其余位才算真降频
+            info["throttle_active"] = bool(mask & ~0x400)
         return info
     # 没 nvidia-smi：读 sysfs，只拿 vendor:device（名字不求）
     for card in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
@@ -647,23 +739,89 @@ def _dir_stat(path: Path) -> dict:
             "mtime": round(mtime, 3) if mtime else None}
 
 
-def _cache_info(pkg: Path, host_cache: Path) -> dict:
-    """着色器缓存在两个地方，缺一个就会把"冷跑"记成热跑：
+VKD3D_CACHE_FILES = ("vkd3d-proton.cache", "vkd3d-proton.cache.write")
 
-      * 宿主 ~/.cache/vkd3d —— run_game.sh 清的就是这个；
-      * **包目录**里的 GLCache/ 与 vkd3d-proton.cache —— vkd3d-proton 真正落盘的位置
-        （run_isolated.sh 也是把这两个从只读挂载里排除掉的）。
-    实测：清掉宿主的那个是空操作，包里的 vkd3d-proton.cache 已经好几天没被改写，
-    因为每次跑都是被 timeout 杀掉、设备没走正常销毁路径 —— 所以"冷/热"目前
-    只可能由 GLCache 与驱动侧缓存区分，指纹必须如实记录，别假设。
+
+def _nvidia_caches() -> dict:
+    """N 卡两个缓存目录的现场。**只观察，不进 env_hash**：
+
+      * ~/.cache/nvidia/GLCache 是 OpenGL 的缓存。实测：整跑前后 8 分钟里 0 个文件
+        被改写（同期跑了两次游戏），所以它不在我们这条 Vulkan 路径上 —— 记它的体积
+        进指纹只会误导，这里只留现场供复查。
+      * ~/.nv/ComputeCache/.metadata 的 mtime 会随我们的跑变化（21:28 / 21:29 两次都在
+        跑窗口内），说明驱动侧确实碰它；但它不可控、也不该删，同样只观察。
     """
-    vkd_cache = pkg / "vkd3d-proton.cache"
+    gl = _dir_stat(Path.home() / ".cache/nvidia/GLCache")
+    meta = Path.home() / ".nv/ComputeCache/.metadata"
+    cc = {"path": str(meta), "mtime": round(meta.stat().st_mtime, 3) if meta.exists() else None}
+    return {"nvidia_glcache": gl, "nvidia_compute_cache": cc}
+
+
+def _cache_state(pkg: Path) -> dict:
+    """层② 的现场。seed 是三态串（none / cache / cache+write），作为可比性的一部分：
+    只有 seed 相同的两次跑才用同一份翻译层缓存作底。sha256 只做审计（volatile），
+    因为跑一次就会多写一点，用 sha 当可比键会让 warm 组永远 NOT_COMPARABLE。"""
+    present = [n for n in VKD3D_CACHE_FILES if (pkg / n).exists()]
+    seed = "cache+write" if len(present) == 2 else ("cache" if present else "none")
     return {
-        "host": _dir_stat(host_cache),
-        "package": {**_dir_stat(pkg / "GLCache"),
-                    "vkd3d_cache_bytes": vkd_cache.stat().st_size if vkd_cache.exists() else 0,
-                    "vkd3d_cache_mtime": round(vkd_cache.stat().st_mtime, 3)
-                    if vkd_cache.exists() else None},
+        "seed": seed,
+        "files": present,
+        "bytes": sum((pkg / n).stat().st_size for n in present),
+        "mtime": round(max([(pkg / n).stat().st_mtime for n in present], default=0), 3) or None,
+        "sha256": {n: sha256_file(pkg / n) for n in present},
+    }
+
+
+def _cache_move_out(pkg: Path, run_dir: Path) -> list[str]:
+    """冷跑：把层②搬进本跑目录（不删）。只碰 vkd3d-proton.cache(.write)。"""
+    bak = run_dir / "cache-before"
+    moved = []
+    for n in VKD3D_CACHE_FILES:
+        src = pkg / n
+        if src.exists():
+            bak.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(bak / n))
+            moved.append(n)
+    return moved
+
+
+def _cache_restore(pkg: Path, run_dir: Path) -> list[str]:
+    """跑完把跑前那份放回去；本跑新生/新写的文件移到本跑目录留档（不留在包里）。"""
+    bak = run_dir / "cache-before"
+    out = []
+    for n in VKD3D_CACHE_FILES:
+        cur, prev = pkg / n, bak / n
+        if prev.exists():
+            if cur.exists():
+                shutil.move(str(cur), str(run_dir / f"cache-created-{n}"))
+            shutil.move(str(prev), str(cur))
+            out.append(n)
+        elif cur.exists():
+            shutil.move(str(cur), str(run_dir / f"cache-born-{n}"))
+            out.append(f"moved-away:{n}")
+    if bak.exists() and not any(bak.iterdir()):
+        bak.rmdir()
+    return out
+
+
+def _cache_info(pkg: Path, host_cache: Path) -> dict:
+    """翻译层缓存（层②）的真实位置与内容。
+
+    实测（VKD3D_DEBUG=info，2026-12-05）：
+      * 默认路径是**相对路径** `vkd3d-proton.cache`，按 **cwd** 解析
+        （日志：`Attempting to load disk cache from: vkd3d-proton.cache`）；
+        我们 cd 进包目录，所以它落在包里。
+      * 设了 VKD3D_SHADER_CACHE_PATH 会变成 `<dir>/vkd3d-proton.<exe>.cache`
+        （日志：`Remapping VKD3D_SHADER_CACHE to: Z:\tmp\vkd3dprobe\vkd3d-proton.game_scarlett_master.exe.cache`）。
+      * 不是"从不回写"：跑起来约 1 秒就开始 flush 到 `*.cache.write`，被 timeout 杀掉时
+        缺的只是最后 rename 成正式缓存那一步 —— 所以冷跑必须同时移走这两个文件。
+    """
+    return {
+        "layer2": {"dir": str(pkg), **_cache_state(pkg)},
+        "observed": {**_nvidia_caches(),
+                     "host_vkd3d_cache": _dir_stat(host_cache),
+                     "package_glcache": _dir_stat(pkg / "GLCache"),
+                     "package_shaders_dump": _dir_stat(pkg / "shaders_dump")},
     }
 
 
@@ -885,6 +1043,7 @@ def _launch(argv, cwd: Path, env: dict, out_path: Path, err_path: Path,
     ts_lines: list[str] = []
     rc = None
     watchdog = ""
+    t0_us = time.monotonic_ns() // 1000        # 与 stderr.ts 的时间戳同一时基
     t0 = time.monotonic()
     with out_path.open("wb") as out, err_path.open("w", encoding="utf-8") as err_fh:
         proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdout=out,
@@ -931,7 +1090,7 @@ def _launch(argv, cwd: Path, env: dict, out_path: Path, err_path: Path,
         err_fh.writelines(ts_lines)
     if rc is not None and rc < 0:
         rc = 128 + (-rc)                 # 与 shell 的 128+sig 对齐
-    return rc, end_us, watchdog, round(time.monotonic() - t0, 3)
+    return rc, end_us, watchdog, round(time.monotonic() - t0, 3), t0_us
 
 
 def _write_cmd_sh(path: Path, argv, env_keys: dict, cwd: Path):
@@ -943,10 +1102,10 @@ def _write_cmd_sh(path: Path, argv, env_keys: dict, cwd: Path):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-INDEX_COLS = ("run_id", "tag", "cache", "class", "bucket", "W_s", "F", "R_total",
-              "R_median", "R_MAD", "dt_last_s", "resets", "present_events",
-              "log_present", "fatal_lines", "ecml", "rc", "wall_s", "watchdog",
-              "env_hash", "git", "dir")
+INDEX_COLS = ("run_id", "tag", "cache", "class", "degraded", "bucket", "W_s", "F",
+              "R_total", "R_median", "R_MAD", "first_present_s", "dt_last_s", "resets",
+              "pso62_reuse", "cache_seed", "present_events", "log_present", "fatal_lines",
+              "ecml", "rc", "wall_s", "watchdog", "env_hash", "git", "dir")
 
 
 def _append_index(row: dict):
@@ -957,6 +1116,8 @@ def _append_index(row: dict):
         cells = []
         for c in INDEX_COLS:
             v = row.get(c, "")
+            if isinstance(v, bool):
+                v = "yes" if v else "no"
             cells.append("-" if v is None or v == "" else str(v))
         fh.write("\t".join(cells) + "\n")
 
@@ -1051,31 +1212,20 @@ def cmd_run(args) -> int:
                                 "b0": 0, "b1": None, "note": "dry-run 未截断"}
             else:
                 if args.cache == "cold":
-                    # 默认只清宿主缓存（= run_game.sh 现在的行为）。包内 GLCache/
-                    # vkd3d-proton.cache 属于"写原包"的范围，要不要清由 --clear-package-cache 决定。
-                    removed = []
-                    targets = [vkd3d_cache, Path.home() / ".cache/mesa_shader_cache"]
-                    if args.clear_package_cache:
-                        targets += [pkg / "GLCache", pkg / "vkd3d-proton.cache"]
-                    for target in targets:
-                        if not target.exists():
-                            continue
-                        if target.is_dir():
-                            shutil.rmtree(target, ignore_errors=True)
-                        else:
-                            target.unlink(missing_ok=True)
-                        removed.append(str(target))
-                    out_lines.append("cleared " + (", ".join(removed) or "（空的）"))
-                    print("   清缓存：" + (", ".join(removed) or "无"))
-                    pkg_files = _cache_info(pkg, vkd3d_cache)["package"]["files"]
-                    if pkg_files and not args.clear_package_cache:
-                        print(f"   注意：包里 GLCache 仍有 {pkg_files} 个文件（未清；"
-                              f"要清加 --clear-package-cache）")
-                elif _cache_info(pkg, vkd3d_cache)["package"]["files"] == 0:
-                    # 声明 warm 但缓存是空的 = 假热，两组一混就把冷热差异当成回归
-                    print(f"   !! cache=warm 但包里没有 GLCache（先跑一次 cold 才有真热）",
+                    # 只搬层②（vkd3d 的磁盘缓存，两个文件名）：移进本跑目录，跑完还原。
+                    # ①shaders.rpf、④GLCache/shaders_dump、③驱动缓存一律不碰。
+                    moved = _cache_move_out(pkg, run_dir)
+                    # 有效 seed 要写进指纹：冷跑实际是在"没有缓存"的前提下跑的，
+                    # 和 warm 跑用同一个 seed 记就会让 env_hash 骗人。
+                    env["cache"]["layer2_before"] = env["cache"]["layer2"]
+                    env["cache"]["layer2"] = _cache_state(pkg)
+                    out_lines.append("cold: moved " + (", ".join(moved) or "（本来就没有）"))
+                    print("   cold：搬走层② " + (", ".join(moved) or "（本来就没有）"))
+                elif env["cache"]["layer2"]["seed"] == "none":
+                    # 声明 warm 但根本没有缓存 = 假热，两组一混就把冷热差异当成回归
+                    print("   !! cache=warm 但包里没有 vkd3d 缓存（这次其实是冷跑）",
                           file=sys.stderr)
-                    out_lines.append("WARN cache=warm 但缓存为空")
+                    out_lines.append("WARN cache=warm 但层②为空")
                 log_info = _truncate_log(log_path)
             env["run"]["log"] = log_info
             (run_dir / "env.json").write_text(
@@ -1096,7 +1246,7 @@ def cmd_run(args) -> int:
                 time.sleep(0.5)
 
             run_env = dict(child_env)
-            rc, end_us, watchdog, wall = _launch(
+            rc, end_us, watchdog, wall, t0_us = _launch(
                 argv, pkg, run_env, run_dir / "stdout.log", run_dir / "stderr.ts",
                 args.seconds, args.grace, log_path, args.max_log_mb)
 
@@ -1110,13 +1260,29 @@ def cmd_run(args) -> int:
             (run_dir / "residue.txt").write_text(
                 "\n".join(out_lines) + f"\nresidue={residue_before}\n", encoding="utf-8")
 
+            # 先看这一跑有没有改写层②，再还原
+            cache_after = _cache_state(pkg)
+            cache_touched = cache_after["seed"] != env["cache"]["layer2"]["seed"] or bool(
+                set(cache_after["files"]) - set(env["cache"]["layer2"]["files"]))
+            # 冷跑会还原，所以"写了缓存"不污染下一跑；只有 warm 跑才让第二跑的底变了
+            cache_written = cache_touched and args.cache != "cold"
+            if args.cache == "cold":
+                restored = _cache_restore(pkg, run_dir)
+                out_lines.append("cold: restored " + (", ".join(restored) or "（无）"))
+            env["cache"]["layer2_after"] = {**cache_after, "touched": cache_touched,
+                                            "written": cache_written}
+            gpu_after = _gpu_info()
+            throttle = bool(gpu_after.get("throttle_active")) or bool(
+                gpu_after.get("temp_c") is not None and gpu_after["temp_c"] >= 85)
+
             res = analyse(run_dir / "stderr.ts", log_path, rc, b0=log_info["b0"], b1=b1,
-                          end_us=end_us, residue=residue_before)
+                          end_us=end_us, residue=residue_before, t0_us=t0_us,
+                          cache_written=cache_written, gpu_throttle=throttle)
 
             # 跑后补指纹：帧间隔声明、包状态、GPU 尾巴
             env["frame_interval_us"] = res["frame_interval_us"]
-            env["post"] = {"gpu": _gpu_info(), "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                                            time.gmtime())}
+            env["post"] = {"gpu": gpu_after,
+                           "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
             env["run"].update({"rc": rc, "wall_s": wall, "watchdog": watchdog})
             env["dlls"] = _dlls_info(dll_dir, pkg)
             env["staged_ok"] = not env["dlls"]["staged_mismatch"]
@@ -1138,7 +1304,8 @@ def cmd_run(args) -> int:
                        "git_dirty": env["git"]["dirty"], "dir": run_id,
                        "frame_interval_us": res["frame_interval_us"],
                        "staged_ok": env["staged_ok"], "residue": residue_before,
-                       "log_bytes": b1}
+                       "log_bytes": b1, "cache_seed": env["cache"]["layer2"]["seed"],
+                       "cache_written": cache_written}
             (run_dir / "summary.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             _append_index(summary)
@@ -1150,7 +1317,10 @@ def cmd_run(args) -> int:
             print(f"   rc={rc} class={summary['class']}"
                   f" bucket={_f(summary.get('bucket'))}"
                   f" c_last={_f(summary.get('c_last'))} W={_f(summary.get('W_s'), 's')}"
-                  f" R={_f(summary.get('R_median'))} wall={wall}s"
+                  f" R={_f(summary.get('R_median'))} first={_f(summary.get('first_present_s'), 's')}"
+                  f" wall={wall}s"
+                  + (f" degraded={'+'.join(summary['degraded_reasons'])}"
+                     if summary.get("degraded") else "")
                   + (f" watchdog={watchdog}" if watchdog else "")
                   + (" residue!" if residue_before else ""))
             if not residue_before:
@@ -1241,9 +1411,10 @@ def _stats(vals):
 
 
 def _aa_noise(vals):
-    """同一组跑对半分，用两半的中位数差估计噪声底（A/A 对照）。"""
+    """同一组跑对半分，用两半的中位数差估计噪声底（A/A 对照）。
+    n<4 时对半分没有统计意义，返回 None（报告里写"-"），别假装噪声是 0。"""
     if len(vals) < 4:
-        return 0.0
+        return None
     odd = vals[0::2]
     even = vals[1::2]
     m_all = statistics.median(vals)
@@ -1255,13 +1426,18 @@ def _aa_noise(vals):
 def cmd_compare(args) -> int:
     metric = args.metric
     if args.tag:
-        base = [r for r in _load_runs(args.tag) if r["class"] == "VALID_TIMEOUT"]
-        cand = []
+        raw_b, raw_c = _load_runs(args.tag), []
         tag = args.tag
     else:
-        base = [r for r in _load_runs(args.baseline) if r["class"] == "VALID_TIMEOUT"]
-        cand = [r for r in _load_runs(args.candidate) if r["class"] == "VALID_TIMEOUT"]
+        raw_b, raw_c = _load_runs(args.baseline), _load_runs(args.candidate)
         tag = args.baseline
+    base = [r for r in raw_b if r["class"] == "VALID_TIMEOUT" and not r.get("degraded")]
+    cand = [r for r in raw_c if r["class"] == "VALID_TIMEOUT" and not r.get("degraded")]
+    dropped = [r for r in (raw_b + raw_c) if r.get("degraded")]
+    if dropped:
+        print(f"排除 {len(dropped)} 个 degraded 跑："
+              + ", ".join(f"{r['run_id']}({'+'.join(r.get('degraded_reasons') or [])})"
+                          for r in dropped))
     if not base:
         print(f"VERDICT: INSUFFICIENT_RUNS（{tag} 没有 VALID_TIMEOUT 的跑）")
         return 1
@@ -1279,14 +1455,18 @@ def cmd_compare(args) -> int:
         return 1
     nf = _aa_noise(vb)
     mad_term = 3 * 1.4826 * sb["mad"] / sb["median"] if sb["median"] else 0.0
-    thr = max(args.min_delta, mad_term, nf)
+    thr = max([args.min_delta, mad_term] + ([nf] if nf is not None else []))
 
     print(f"metric={metric} baseline={tag} n={sb['n']}")
     print(f"  baseline  median={sb['median']:.3f} MAD={sb['mad']:.3f} "
           f"min={sb['min']:.3f} max={sb['max']:.3f}")
     print(f"  阈值 = max(min_delta={args.min_delta:.2f}, 3*1.4826*MAD/med={mad_term:.3f},"
-          f" A/A噪声底={nf:.3f}) = {thr:.3f}")
+          f" A/A噪声底={'-' if nf is None else f'{nf:.3f}'}) = {thr:.3f}")
     if not cand:
+        if nf is None:
+            print(f"  A/A 自比：n={sb['n']}，对半分没有统计意义")
+            print("VERDICT: INSUFFICIENT_RUNS（估噪声底至少要 4 个有效跑）")
+            return 1
         print(f"  A/A 自比：噪声底 {nf:.1%}")
         print("VERDICT: WITHIN_NOISE" if nf <= args.min_delta else "VERDICT: NOISY_HOST")
         return 0
@@ -1342,13 +1522,14 @@ def main(argv=None) -> int:
     rn.add_argument("--tag", default="adhoc")
     rn.add_argument("--seconds", type=int, default=30)
     rn.add_argument("--runs", type=int, default=1)
-    rn.add_argument("--cache", choices=("cold", "warm"), default="cold")
+    rn.add_argument("--cache", choices=("cold", "warm"), default="warm",
+                    help="默认 warm：一个缓存文件都不动")
+    rn.add_argument("--cold", action="store_true",
+                    help="冷跑：只把层② vkd3d-proton.cache(.write) 移到本跑目录，跑完还原")
     rn.add_argument("--dry-run", action="store_true")
     rn.add_argument("--grace", type=int, default=10, help="timeout -k 的宽限秒数")
     rn.add_argument("--max-log-mb", type=int, default=64)
     rn.add_argument("--no-copy", action="store_true", help="不覆盖包里的 shim")
-    rn.add_argument("--clear-package-cache", action="store_true",
-                    help="cold 时连包内 GLCache/vkd3d-proton.cache 一起清（属于写原包，默认不干）")
     rn.add_argument("--kill-all", action="store_true",
                     help="残留检查扩到全场 game_scar*/wineserver（等同 run_game.sh 的清场）")
     rn.add_argument("--package", default=str(ROOT.parent / "GTA6.Xbox.v1.0.2.1-CYBERLEEK"))
@@ -1372,6 +1553,8 @@ def main(argv=None) -> int:
     cp.set_defaults(func=cmd_compare)
 
     args = ap.parse_args(argv)
+    if getattr(args, "cold", False):
+        args.cache = "cold"
     if args.cmd == "compare" and not args.tag and not (args.baseline and args.candidate):
         print("compare 需要 --baseline 与 --candidate，或单独的 --tag", file=sys.stderr)
         return 2

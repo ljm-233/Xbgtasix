@@ -13,6 +13,11 @@
     "log_c_last": 240,
     "sources_agree": true,
     "W_s": 8.0,
-    "R_median": 30.0
+    "R_median": 30.0,
+    "degraded": true,
+    "degraded_reasons": [
+      "present_reset"
+    ],
+    "pso62_reuse": 0
   }
 }
