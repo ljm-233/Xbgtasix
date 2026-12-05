@@ -55,11 +55,12 @@ EXE = "game_scarlett_master.exe"
 
 # ---------------------------------------------------------------- 输出着色
 # 只在终端上上色；重定向到文件/管道时保持纯文本（避免日志里塞 ANSI 码）。
-# 上色规则：默认跟随终端；NO_COLOR 关闭；CLICOLOR_FORCE=1 / XBGTASIX_COLOR=1 强制打开。
-# 加这个强制开关是因为不少环境（含本机 kitty+fish）会导出 NO_COLOR=1，
-# 光靠"存在性"判断会让人以为着色没生效。
-_FORCE_COLOR = os.environ.get("CLICOLOR_FORCE") == "1" or os.environ.get("XBGTASIX_COLOR") == "1"
-_COLOR_ENABLED = _FORCE_COLOR or (sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+# 上色规则：**只要是终端就上色**，不需要任何开关。
+# 不认 NO_COLOR：本机的 NO_COLOR=1 是上游环境塞进来的（agent shell 里也是 1），
+# 按它走会让着色功能对使用者完全不可见 —— 那等于没有这个功能。
+# 真要关闭：XBGTASIX_NO_COLOR=1。要强制（例如管道里也不要无色）：CLICOLOR_FORCE=1。
+_FORCE_COLOR = os.environ.get("CLICOLOR_FORCE") == "1"
+_COLOR_ENABLED = _FORCE_COLOR or (sys.stdout.isatty() and not os.environ.get("XBGTASIX_NO_COLOR"))
 _C = {
     "red": "\033[31m", "green": "\033[32m", "yellow": "\033[33m",
     "blue": "\033[34m", "magenta": "\033[35m", "cyan": "\033[36m",
