@@ -2,6 +2,11 @@
   "rc": 5,
   "end_us": 500200,
   "expect": {
-    "class": "EARLY_ASSERT"
+    "class": "EARLY_ASSERT",
+    "present_events": 0,
+    "log_present_lines": 0,
+    "log_c_last": null,
+    "sources_agree": true,
+    "fatal_lines": 1
   }
 }

@@ -1,0 +1,18 @@
+{
+  "rc": 124,
+  "end_us": 18200000,
+  "expect": {
+    "class": "VALID_TIMEOUT",
+    "c_last": 240,
+    "F": 239,
+    "bucket": "30",
+    "present_events": 6,
+    "resets": 1,
+    "present_reset": true,
+    "log_present_lines": 6,
+    "log_c_last": 240,
+    "sources_agree": true,
+    "W_s": 8.0,
+    "R_median": 30.0
+  }
+}

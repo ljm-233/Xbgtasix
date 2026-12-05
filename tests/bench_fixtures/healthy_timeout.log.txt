@@ -1,0 +1,6 @@
+[d3d12_xs] DXGI Present consecutive=1 size=3840x2160 format=28
+[d3d12_xs] DXGI Present consecutive=120 size=3840x2160 format=28
+[d3d12_xs] DXGI Present consecutive=240 size=3840x2160 format=28
+[d3d12_xs] DXGI Present consecutive=360 size=3840x2160 format=28
+[d3d12_xs] DXGI Present consecutive=480 size=3840x2160 format=28
+[d3d12_xs] DXGI Present consecutive=600 size=3840x2160 format=28

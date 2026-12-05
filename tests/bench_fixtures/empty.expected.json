@@ -1,6 +1,9 @@
 {
   "rc": 1,
   "expect": {
-    "class": "INVALID_NO_LOG"
+    "class": "INVALID_NO_LOG",
+    "present_events": 0,
+    "log_present_lines": 0,
+    "sources_agree": true
   }
 }

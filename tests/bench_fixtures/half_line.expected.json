@@ -4,6 +4,11 @@
   "expect": {
     "class": "VALID_TIMEOUT",
     "c_last": 240,
-    "F": 239
+    "F": 239,
+    "present_events": 3,
+    "log_present_lines": 3,
+    "log_c_last": 240,
+    "sources_agree": true,
+    "W_s": 7.967
   }
 }

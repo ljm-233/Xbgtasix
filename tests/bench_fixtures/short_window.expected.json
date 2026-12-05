@@ -1,0 +1,13 @@
+{
+  "rc": 124,
+  "end_us": 3050000,
+  "expect": {
+    "class": "INVALID_SHORT_WINDOW",
+    "c_last": null,
+    "present_events": 2,
+    "resets": 0,
+    "log_present_lines": 2,
+    "log_c_last": 120,
+    "sources_agree": true
+  }
+}

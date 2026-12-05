@@ -7,6 +7,14 @@
     "F": 599,
     "bucket": "30",
     "R_total": 30.0,
-    "R_median": 30.0
+    "R_median": 30.0,
+    "present_events": 6,
+    "resets": 0,
+    "present_reset": false,
+    "log_present_lines": 6,
+    "log_c_last": 600,
+    "sources_agree": true,
+    "fatal_lines": 0,
+    "W_s": 19.966
   }
 }

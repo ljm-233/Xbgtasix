@@ -6,6 +6,11 @@
     "class": "VALID_TIMEOUT",
     "c_last": 120,
     "F": 119,
-    "bucket": "30"
+    "bucket": "30",
+    "present_events": 2,
+    "log_present_lines": 2,
+    "log_c_last": 120,
+    "sources_agree": true,
+    "W_s": 3.967
   }
 }

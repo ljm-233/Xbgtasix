@@ -1,6 +1,9 @@
 {
   "rc": 53,
   "expect": {
-    "class": "STARTUP_FAIL"
+    "class": "STARTUP_FAIL",
+    "present_events": 0,
+    "log_present_lines": 0,
+    "sources_agree": true
   }
 }

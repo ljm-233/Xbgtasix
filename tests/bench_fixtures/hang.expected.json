@@ -2,6 +2,11 @@
   "rc": 137,
   "end_us": 20966587,
   "expect": {
-    "class": "HANG"
+    "class": "HANG",
+    "present_events": 3,
+    "log_present_lines": 3,
+    "log_c_last": 240,
+    "sources_agree": true,
+    "dt_last_s": 12.0
   }
 }

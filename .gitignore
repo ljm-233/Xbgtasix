@@ -19,3 +19,6 @@ __pycache__/
 /gdk/
 /gdk_setup/
 /gdk_x/
+
+# 基准产物：本机跑出来的数据（runs/index.tsv 都是），只入 tools/bench.py 与 tests/bench_fixtures
+/bench/
