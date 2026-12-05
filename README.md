@@ -189,6 +189,9 @@ free -m        # 可用 > 5 GB（游戏预留 24 GiB 虚拟空间并按页提交
 | `XBGTASIX_LIST_SLOT_DELTA` / `DEV_SLOT_DELTA` | 0 | 槽位整体偏移的单变量实验（默认别动） |
 | `XBGTASIX_PATH_REWRITE` | 开 | 把 `G:\…` 换成真实目录，不依赖 Wine 盘符 |
 | `XBGTASIX_PLATFORM` | 自动 | 钉死 `windows` / `wine` 主机探测 |
+| `XBGTASIX_LOG_TS` | 关 | 给每行日志加 `[+秒.毫秒]` 前缀（默认关：会破坏按行首的 grep） |
+| `XBGTASIX_LOG_DIAG` | 关 | `=1` 把"终端 sink 解析到哪"写进日志文件；`=2` 每 64 行一次 |
+| `XBGTASIX_NO_COLOR` | 关 | 关闭终端着色；`CLICOLOR_FORCE=1` 反向强制（管道里也要颜色） |
 
 ---
 

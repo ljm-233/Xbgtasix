@@ -298,8 +298,28 @@ static void log_emit(Lv lv, const char* fmt, va_list ap) {
     // 第一次写日志时装异常钩子：它必须在"游戏还没调用任何 shim 初始化"时就已经就位，
     // 否则游戏在更早的位置崩溃就抓不到（实测挂在 set_game_root 上装，游戏没走到那）。
     maybe_install_veh();
+    char raw[2048];
+    vsnprintf(raw, sizeof(raw), fmt, ap);
+
+    // 可选时间戳（默认关）：XBGTASIX_LOG_TS=1 时给每行加 [+秒.毫秒]。
+    // 默认关是因为 run_game.sh / bench.py 都用行首做 grep 与解析，
+    // 一开就会破掉那些匹配 —— 属于"要看时间才开"的诊断项。
+    static const bool ts_on = [] {
+        char v[8] = {0};
+        return GetEnvironmentVariableA("XBGTASIX_LOG_TS", v, sizeof(v)) > 0 && v[0] == '1';
+    }();
     char line[2048];
-    vsnprintf(line, sizeof(line), fmt, ap);
+    if (ts_on) {
+        static const ULONGLONG t0 = GetTickCount64();
+        const ULONGLONG dt = GetTickCount64() - t0;
+        _snprintf(line, sizeof(line), "[+%llu.%03llu] %s",
+                  static_cast<unsigned long long>(dt / 1000),
+                  static_cast<unsigned long long>(dt % 1000), raw);
+        line[sizeof(line) - 1] = '\0';
+    } else {
+        strncpy(line, raw, sizeof(line) - 1);
+        line[sizeof(line) - 1] = '\0';
+    }
 
     HANDLE h = stderr_handle();
     bool write_ok = false;

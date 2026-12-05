@@ -117,3 +117,17 @@ wine cmd /c "if exist G:\\appdata0.rpf (echo G_YES) else (echo G_NO)"   # -> G_Y
 "注册表计数为 0"、"分发列表为空"，两次都被实测推翻；真正的原因（盘符假成功）
 是探针打出 `"G:/appdata0.rpf"` + 三行 Win32 自检之后**五分钟内**确定的。
 反汇编适合回答"它是怎么写的"，不适合回答"运行时到底是什么值"。
+
+## GUI 子系统进程拿不到 stderr（Proton wine，2026-12-05 实测）
+
+现象：shim 的日志在终端上**一条都看不到**，但日志文件里内容齐全。
+
+原因：Proton 的 wine 启动 **GUI 子系统** exe 时不建 console，于是
+`GetStdHandle(STD_ERROR_HANDLE)` 返回 NULL、msvcrt 的 `stderr` 是
+`_NO_CONSOLE_FILENO(-2)`，每次 `fwrite(stderr)` 都失败（`ferror=16`）。
+console 子系统的测试程序不会有这个问题 —— 这也是"用测试程序验证着色通过、
+真游戏却没输出"的原因。
+
+做法（`src/trace.cpp` 的 sink 解析）：`GetStdHandle` 有效就用；否则重开宿主
+fd 2（`Z:\proc\self\fd\2`，Wine 的 Z: 映射到 `/`）直接 `WriteFile`。
+一行一次 write，顺带避免多线程把两条日志搅在一起。
