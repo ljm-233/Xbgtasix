@@ -108,6 +108,16 @@ inline HRESULT present_one_plane(CommandQueueProxy* self, UINT plane_count,
             if (present.immediate_threshold != 0 || present.view_count > 1 ||
                 present.extension_count || (present.flags & ~immediate)) return E_NOTIMPL;
             if (present.flags & immediate) sync_interval = 0;
+            // 记下 flags 与推导出的 sync_interval：48 presents/s 究竟是
+            // "渲染吞吐" 还是 "vsync 量化（240/5）"，取决于游戏有没有传 IMMEDIATE。
+            // 这条日志是零风险的判定依据，别再靠猜。
+            static std::atomic<int> flag_budget{0};
+            if (flag_budget.fetch_add(1, std::memory_order_relaxed) < 3) {
+                xbgtasix::logf("[d3d12_xs] PresentX 参数 flags=0x%x immediate_threshold=%g "
+                               "view_count=%u -> sync_interval=%u",
+                               present.flags, static_cast<double>(present.immediate_threshold),
+                               present.view_count, sync_interval);
+            }
         }
     }
     std::lock_guard lock(self->present_mutex);
