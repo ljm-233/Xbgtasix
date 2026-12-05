@@ -12,9 +12,17 @@ namespace xbgtasix {
 
 // XBGTASIX_UNIMPL=stop|log  （默认 stop：未实现就打印调用名并退出，避免"猜错语义继续跑"）
 // XBGTASIX_LOG=<path>        （默认 exe 同目录 xbgtasix.log）
+// XBGTASIX_LOG_DIAG=1|2      把"终端 sink 解析到哪"写进日志文件（1=每个进程一行，2=每 64 行一次）
+// XBGTASIX_NO_COLOR=1        关掉终端着色（默认：只要是终端就上色；NO_COLOR 不认）
+// CLICOLOR_FORCE=1           就算不是终端也上色（会给重定向的文件/管道塞 ESC，慎用）
 enum class UnimplMode { Stop, Log };
 
+// 一条日志两个 sink：终端（是终端才上色）+ XBGTASIX_LOG 文件（永远纯文本）。
+// 级别只决定颜色，不改变文本：文件里的行与历史格式逐字节一致。
+// logf=普通，logw=警告（黄），loge=错误（红）。老调用点仍可用文本关键词兜底。
 void logf(const char* fmt, ...);
+void logw(const char* fmt, ...);
+void loge(const char* fmt, ...);
 void unimpl(const char* api);
 UnimplMode unimpl_mode();
 

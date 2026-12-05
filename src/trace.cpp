@@ -2,7 +2,6 @@
 #include "xbgtasix/trace.h"
 
 #include <windows.h>
-#include <io.h>
 #include <winternl.h>   // RtlCaptureStackBackTrace
 
 #include <mutex>
@@ -11,6 +10,10 @@
 #include <string>
 
 namespace xbgtasix {
+// 终端 sink（定义在本文件后段）。ensure_open 的告警要直接写它：从那里再走 logf
+// 会回头进 write_file_line -> ensure_open，形成递归，且此时 g_mu 已在调用方手里。
+static HANDLE stderr_handle();
+
 namespace {
 
 std::mutex g_mu;
@@ -37,7 +40,16 @@ void ensure_open() {
         if (try_open(path)) return;
         // 显式路径打不开时不能直接放弃：调用方（启动器）可能给了个相对/不可写路径。
         // 继续走下面的回落链，至少还能落一份日志。
-        fprintf(stderr, "[xbgtasix] 警告：XBGTASIX_LOG=%s 打不开，改用回落路径\n", path);
+        // 这条告警直接写终端 sink 而不是 stdio/fprintf：stdio 的 stderr 在 Proton wine 的
+        // GUI 进程里是死句柄（fd=-2），写进去等于丢掉；也不能回头调 logf（会重入本函数）。
+        char warn[600];
+        _snprintf(warn, sizeof(warn),
+                  "[xbgtasix] 警告：XBGTASIX_LOG=%s 打不开，改用回落路径\n", path);
+        HANDLE eh = stderr_handle();
+        if (eh && eh != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(eh, warn, static_cast<DWORD>(strlen(warn)), &w, nullptr);
+        }
     }
     char exe[MAX_PATH] = {0};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -136,70 +148,246 @@ UnimplMode unimpl_mode() {
 
 void maybe_install_veh();   // 定义在下方
 
-// ---------------------------------------------------------------- 控制台着色
-// 只在 stderr 真的是终端时上色；写进日志文件的永远是纯文本（否则日志会混入 ESC 码）。
-// 关闭方式：NO_COLOR=1 或 XBGTASIX_NO_COLOR=1。
-static int console_color_mode() {
+// ---------------------------------------------------------------- 输出 sink
+// 目标：一行字节送到"使用者能看到的地方"，且只在真终端上上色；写进日志文件的永远是
+// 纯文本（ESC 码绝不进 xbgtasix.log）。
+//
+// 为什么不能直接用 stdio 的 stderr（2026-12-05 实测，Proton wine-11.0 + kitty）：
+//   ./tools/run_game.sh 起的是 GUI 子系统 exe，Proton 的 wine 不给它建 console，于是
+//   GetStdHandle(STD_ERROR_HANDLE)=NULL、msvcrt 的 stderr 是 _NO_CONSOLE_FILENO(-2)，
+//   每一次 fwrite(..., stderr) 都失败（ferror=16）——终端上一条 shim 日志都看不到。
+//   但宿主侧 fd 2 仍然开着（就是脚本/kitty 的终端），所以下面这条解析链能把它拿回来。
+//
+// sink 解析（整个进程只算一次）：
+//   1) GetStdHandle(STD_ERROR_HANDLE) 有效 → 直接用（真 Windows / 上游 wine / 用户重定向）
+//   2) 否则重新打开宿主 fd 2：Z:\proc\self\fd\2（Wine 的 Z: 默认映射到 /）。
+//      这条路上字节不过 conhost，UTF-8 与 ANSI 都原样到终端（实测 conhost 会把中文二次编码）
+//   3) 都不行 → 只剩文件 sink
+// 写端统一用 WriteFile 而不是 stdio：一行一次 write，多线程下不会把两条日志搅在一起。
+static HANDLE g_err = INVALID_HANDLE_VALUE;
+static std::once_flag g_err_once;
+static const char* g_err_route = "<unresolved>";
+
+static HANDLE resolve_stderr_handle() {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    const DWORD t = h ? GetFileType(h) : FILE_TYPE_UNKNOWN;
+    if (h && t != FILE_TYPE_UNKNOWN) {
+        g_err_route = "std";
+        return h;
+    }
+    SetLastError(0);
+    h = CreateFileA("Z:\\proc\\self\\fd\\2", FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        g_err_route = "host-fd2";
+        return h;
+    }
+    g_err_route = "none";
+    return INVALID_HANDLE_VALUE;
+}
+
+static HANDLE stderr_handle() {
+    std::call_once(g_err_once, [] { g_err = resolve_stderr_handle(); });
+    return g_err;
+}
+
+// 着色判据不是"有没有 Windows 控制台"，而是"这串字节最后会不会被当成 ANSI 解释"：
+//   · 有 console（真 Windows / wine 建了 console）→ 先打开 VTP，再上色
+//   · 没有 console 但句柄是字符设备（Wine 下就是宿主终端）→ 字节直通终端，照样上色
+//   · 文件/管道（用户重定向、被 tee）→ 纯文本
+// 关闭方式：XBGTASIX_NO_COLOR=1；强制：CLICOLOR_FORCE=1。
+// 故意不认 NO_COLOR —— 本机 NO_COLOR=1 是上游环境注入的，认它等于把这个功能关掉。
+static int color_enabled() {
     static int cached = -1;
     if (cached >= 0) return cached;
     cached = 0;
-    char off[8] = {0};
-    // 规则：stderr 是终端就上色，不需要开关。
-    // 故意不认 NO_COLOR —— 本机 NO_COLOR=1 是上游环境塞进来的，按它走会让
-    // 着色对使用者完全不可见（实测就是这样"没颜色"）。要关就设 XBGTASIX_NO_COLOR=1。
-    const bool forced = GetEnvironmentVariableA("CLICOLOR_FORCE", off, sizeof(off)) > 0 &&
-                        off[0] == '1';
+    char v[8] = {0};
+    const bool forced =
+        GetEnvironmentVariableA("CLICOLOR_FORCE", v, sizeof(v)) > 0 && v[0] == '1';
     if (!forced) {
-        if (GetEnvironmentVariableA("XBGTASIX_NO_COLOR", off, sizeof(off)) > 0) return cached;
-        if (!_isatty(_fileno(stderr))) return cached;
-    }
-    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD mode = 0;
-    if (!h || !GetConsoleMode(h, &mode)) return cached;
-    if (!(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
-        if (!SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) return cached;
+        if (GetEnvironmentVariableA("XBGTASIX_NO_COLOR", v, sizeof(v)) > 0) return cached;
+        HANDLE h = stderr_handle();
+        if (!h || h == INVALID_HANDLE_VALUE) return cached;
+        if (GetFileType(h) != FILE_TYPE_CHAR) return cached;   // 文件/管道：保持纯文本
+        DWORD mode = 0;
+        if (GetConsoleMode(h, &mode)) {
+            if (!(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+                SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+        // 拿不到 console mode 不等于"不是终端"：Wine 的 GUI 进程没有 console，
+        // 但句柄就是宿主终端，ESC 由 kitty/fish 自己解释。
     }
     cached = 1;
     return cached;
 }
 
-// 按内容挑颜色：错误红、警告黄、通过绿、其余不上色（避免整屏花掉）
-static const char* console_color_for(const char* line) {
+// 级别只影响"上不上色 / 上什么色"，不影响文本：日志文件里的行必须和以前逐字节一致
+// （run_game.sh 与 tools/bench.py 都在 grep 这些行）。
+enum class Lv { Info, Warn, Error };
+
+// 一行终端文本怎么拼：整行级别色 > 模块标签 dim + 正文原色。
+// 为什么要标签色：绝大多数行是普通进度信息（Present/提交/RVA），按"只给错误上色"的话
+// 屏幕上 99% 的行是白的，使用者会再次觉得"没颜色"。标签着色只改终端字节，
+// 文件 sink 仍然拿未着色的原文。
+static const char* level_color(Lv lv, const char* line) {
     auto has = [line](const char* needle) { return std::strstr(line, needle) != nullptr; };
+    if (lv == Lv::Error) return "\033[31m";
+    if (lv == Lv::Warn) return "\033[33m";
+    // 老调用点没有级别：按文本兜底（新代码请直接用 logw/loge）
     if (has("FATAL") || has("err:") || has("错误") || has("失败")) return "\033[31m";
     if (has("warn") || has("fixme") || has("警告")) return "\033[33m";
     if (has("PASS") || has("成功")) return "\033[32m";
     return nullptr;
 }
 
-void logf(const char* fmt, ...) {
+// 把 [tag] 前缀单独染一下（dim）。前缀必须在行首、闭合方括号在 32 字节以内，
+// 否则整行原样输出 —— 不能因为一行里恰好有方括号就把后半行吃掉。
+static size_t tag_span(const char* line) {
+    if (line[0] != '[') return 0;
+    for (size_t i = 1; i < 32; ++i) {
+        if (line[i] == ']') return i + 1;
+        if (line[i] == '\0' || line[i] == '\n') return 0;
+    }
+    return 0;
+}
+
+// 生成终端字节：带码或纯文本，截断安全（绝不把 ESC[0m 切掉一半）。
+static size_t build_terminal_line(char* out, size_t cap, Lv lv, const char* line) {
+    const size_t len = strlen(line);
+    if (!color_enabled() || cap < 16) {
+        const size_t take = len < cap - 1 ? len : cap - 1;
+        memcpy(out, line, take);
+        out[take] = '\n';
+        return take + 1;
+    }
+    const char* whole = level_color(lv, line);
+    const size_t tag = whole ? 0 : tag_span(line);   // [tag] 前缀单独染色
+    const size_t head = whole ? 5u : (tag ? 4u : 0u);
+    size_t take = cap - head - 5;                    // 前缀 + 复位(4) + '\n'(1)
+    if (take > len) take = len;
+    size_t used = 0;
+    if (whole) {
+        memcpy(out, whole, 5);
+        used = 5;
+    } else if (tag) {
+        memcpy(out, "\033[2m", 4);
+        used = 4;
+    }
+    const size_t first = (tag && tag < take) ? tag : take;
+    memcpy(out + used, line, first);
+    used += first;
+    if (tag && tag < take) {
+        memcpy(out + used, "\033[0m", 4);
+        used += 4;
+        memcpy(out + used, line + first, take - first);
+        used += take - first;
+    }
+    memcpy(out + used, "\033[0m", 4);
+    used += 4;
+    out[used++] = '\n';
+    return used;
+}
+
+static void write_file_line(const char* text);
+static void log_sink_diag(unsigned long long seq, Lv lv, bool write_ok, unsigned long wrote,
+                          unsigned long err);
+
+// 一次日志落两个 sink：终端（带码，且一行一次写）+ 文件（纯文本）。
+static void log_emit(Lv lv, const char* fmt, va_list ap) {
     // 第一次写日志时装异常钩子：它必须在"游戏还没调用任何 shim 初始化"时就已经就位，
     // 否则游戏在更早的位置崩溃就抓不到（实测挂在 set_game_root 上装，游戏没走到那）。
     maybe_install_veh();
-    // 先在锁外把整行格式化好，再在锁内一次 WriteFile：
-    // 原来持锁 fprintf+fflush，stderr 若接的是无人读的管道会整段卡死
     char line[2048];
+    vsnprintf(line, sizeof(line), fmt, ap);
+
+    HANDLE h = stderr_handle();
+    bool write_ok = false;
+    unsigned long wrote = 0, werr = 0;
+    if (h && h != INVALID_HANDLE_VALUE) {
+        char buf[2112];
+        const size_t used = build_terminal_line(buf, sizeof(buf), lv, line);
+        SetLastError(0);
+        write_ok = WriteFile(h, buf, static_cast<DWORD>(used), &wrote, nullptr) != FALSE;
+        if (!write_ok) werr = static_cast<unsigned long>(GetLastError());
+    }
+
+    // 诊断按行计数，但只在 XBGTASIX_LOG_DIAG 打开时才有输出（默认零成本）。
+    static const int diag_mode = [] {
+        char v[8] = {0};
+        return GetEnvironmentVariableA("XBGTASIX_LOG_DIAG", v, sizeof(v)) > 0 ? atoi(v) : 0;
+    }();
+    if (diag_mode > 0) {
+        static unsigned long long n = 0;
+        const unsigned long long seq = n++;
+        if (seq == 0 || (diag_mode >= 2 && seq % 64 == 0)) {
+            log_sink_diag(seq, lv, write_ok, wrote, werr);
+        }
+    }
+
+    write_file_line(line);   // 文件 sink 只拿 line 本身：永远不含 ESC
+}
+
+// sink 自检：把"这条路到底通向哪"写进日志文件，不依赖终端本身能不能收。
+// XBGTASIX_LOG_DIAG=1 每个进程第一行一次；=2 之后每 64 行一次（抓运行中被改写）。
+static void log_sink_diag(unsigned long long seq, Lv lv, bool write_ok, unsigned long wrote,
+                          unsigned long err) {
+    HANDLE h = stderr_handle();
+    DWORD mode = 0;
+    const bool has_console = h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode);
+    const unsigned long ftype =
+        (h && h != INVALID_HANDLE_VALUE) ? static_cast<unsigned long>(GetFileType(h)) : 0;
+    char term[64] = {0}, nc[16] = {0};
+    if (GetEnvironmentVariableA("TERM", term, sizeof(term)) == 0) strcpy(term, "<unset>");
+    if (GetEnvironmentVariableA("NO_COLOR", nc, sizeof(nc)) == 0) strcpy(nc, "<unset>");
+    char msg[640];
+    _snprintf(msg, sizeof(msg),
+              "[xbgtasix] [diag#%llu] route=%s handle=0x%llX type=%lu(2=CHAR) console=%d "
+              "mode=0x%lX color=%d lv=%d write_ok=%d wrote=%lu err=%lu TERM=%s NO_COLOR=%s",
+              seq, g_err_route, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)),
+              ftype, static_cast<int>(has_console), static_cast<unsigned long>(mode),
+              color_enabled(), static_cast<int>(lv), static_cast<int>(write_ok), wrote, err, term,
+              nc);
+    write_file_line(msg);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        const size_t n = strlen(msg);
+        WriteFile(h, msg, static_cast<DWORD>(n), &w, nullptr);
+        WriteFile(h, "\n", 1, &w, nullptr);
+    }
+}
+
+void logf(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
+    log_emit(Lv::Info, fmt, ap);
     va_end(ap);
-    const size_t len = strlen(line);
+}
 
-    const char* color = console_color_mode() ? console_color_for(line) : nullptr;
-    if (color) fwrite(color, 1, 5, stderr);
-    fwrite(line, 1, len, stderr);
-    if (color) fwrite("\033[0m", 1, 4, stderr);
-    fputc('\n', stderr);
-    fflush(stderr);   // stderr 本来就不该在锁内 flush
+void logw(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    log_emit(Lv::Warn, fmt, ap);
+    va_end(ap);
+}
 
+void loge(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    log_emit(Lv::Error, fmt, ap);
+    va_end(ap);
+}
+
+// 文件 sink：纯文本、一次 WriteFile 一整行、锁内完成（多线程不会把两行搅在一起）。
+// 调用方负责格式化；这里只负责追加和换行。
+static void write_file_line(const char* text) {
     std::lock_guard<std::mutex> lock(g_mu);
     ensure_open();
-    if (g_handle != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        char buf[2064];
-        const int n = _snprintf(buf, sizeof(buf), "%s\n", line);
-        WriteFile(g_handle, buf, static_cast<DWORD>(n > 0 ? n : 0), &written, nullptr);
-    }
+    if (g_handle == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    char buf[2300];
+    const int n = _snprintf(buf, sizeof(buf), "%s\n", text);
+    WriteFile(g_handle, buf, static_cast<DWORD>(n > 0 ? n : 0), &written, nullptr);
 }
 
 // 环境变量只读一次：桩是热路径，而且运行期改 env 会让行为不确定
@@ -832,14 +1020,14 @@ inline void install_g_write_watchpoint() {
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     HANDLE th = GetCurrentThread();
     if (!GetThreadContext(th, &ctx)) {
-        logf("[xbgtasix] 写断点：取线程上下文失败 err=%lu", GetLastError());
+        loge("[xbgtasix] 写断点：取线程上下文失败 err=%lu", GetLastError());
         return;
     }
     ctx.Dr0 = target;
     ctx.Dr7 = 0x000D0001ULL;      // 8 字节写断点，局部使能 0
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     if (!SetThreadContext(th, &ctx)) {
-        logf("[xbgtasix] 写断点：设置失败 err=%lu", GetLastError());
+        loge("[xbgtasix] 写断点：设置失败 err=%lu", GetLastError());
         return;
     }
     logf("[xbgtasix] 已对 game+0x75E6FF0（g）装硬件写断点：地址=0x%llX Dr7=0x%llX", target,
@@ -882,7 +1070,7 @@ inline void patch_game_assert() {
         auto* target = reinterpret_cast<unsigned char*>(base + rva);
         DWORD old_protect = 0;
         if (!VirtualProtect(target, 1, PAGE_EXECUTE_READWRITE, &old_protect)) {
-            logf("[xbgtasix] patch 断言：0x%llX 处 VirtualProtect 失败 err=%lu", rva,
+            loge("[xbgtasix] patch 断言：0x%llX 处 VirtualProtect 失败 err=%lu", rva,
                  GetLastError());
             return;
         }
@@ -1023,7 +1211,7 @@ void install_ctx_write_watchpoint() {
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     HANDLE th = GetCurrentThread();
     if (!GetThreadContext(th, &c)) {
-        logf("[xbgtasix] ctx 写断点：取线程上下文失败 err=%lu", GetLastError());
+        loge("[xbgtasix] ctx 写断点：取线程上下文失败 err=%lu", GetLastError());
         return;
     }
     if (c.Dr1 == target && (c.Dr7 & 0x4)) return;   // 已经装在同一地址上了
@@ -1031,7 +1219,7 @@ void install_ctx_write_watchpoint() {
     c.Dr7 |= 0x00D00004ULL;
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     if (!SetThreadContext(th, &c)) {
-        logf("[xbgtasix] ctx 写断点：设置失败 err=%lu", GetLastError());
+        loge("[xbgtasix] ctx 写断点：设置失败 err=%lu", GetLastError());
         return;
     }
     logf("[xbgtasix] 已对 ctx+0xC04 装硬件写断点：ctx=0x%llX 目标=0x%llX Dr7=0x%llX 当前值=%d",

@@ -60,7 +60,25 @@ EXE = "game_scarlett_master.exe"
 # 按它走会让着色功能对使用者完全不可见 —— 那等于没有这个功能。
 # 真要关闭：XBGTASIX_NO_COLOR=1。要强制（例如管道里也不要无色）：CLICOLOR_FORCE=1。
 _FORCE_COLOR = os.environ.get("CLICOLOR_FORCE") == "1"
-_COLOR_ENABLED = _FORCE_COLOR or (sys.stdout.isatty() and not os.environ.get("XBGTASIX_NO_COLOR"))
+
+
+def _color_enabled_on(stream) -> bool:
+    """按"这条流自己"判，不按 stdout 判。
+
+    以前用 `sys.stdout.isatty()` 决定一切：`bench.py > out.txt` 而 stderr 仍是终端时
+    错误行就没有颜色；反过来 `bench.py | tee` 而 stderr 是终端时，颜色码会跟着
+    err=True 的行进到管道/文件里。逐流判断两个方向都对。
+    """
+    if _FORCE_COLOR:
+        return True
+    if os.environ.get("XBGTASIX_NO_COLOR"):
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 _C = {
     "red": "\033[31m", "green": "\033[32m", "yellow": "\033[33m",
     "blue": "\033[34m", "magenta": "\033[35m", "cyan": "\033[36m",
@@ -78,9 +96,9 @@ _VERDICT_COLOR = {
 }
 
 
-def paint(text: str) -> str:
+def paint(text: str, stream=None) -> str:
     """按关键词给一行上色：状态词优先，其次 == 标题行整体加粗。"""
-    if not _COLOR_ENABLED:
+    if not _color_enabled_on(sys.stdout if stream is None else stream):
         return text
     for word, color in _VERDICT_COLOR.items():
         if word in text:
@@ -93,7 +111,8 @@ def paint(text: str) -> str:
 
 
 def emit(text: str = "", *, err: bool = False) -> None:
-    print(paint(text), file=sys.stderr if err else sys.stdout)
+    stream = sys.stderr if err else sys.stdout
+    print(paint(text, stream), file=stream)
 
 
 PRESENT_RE = re.compile(r"DXGI Present consecutive=(\d+) size=(\d+)x(\d+) format=(\d+)")

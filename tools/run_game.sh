@@ -113,6 +113,9 @@ start=$(date +%s)
 #   wine 对 SIGINT/SIGHUP 基本不响应，所以 Ctrl-C 或关终端时脚本退了、
 #   游戏还在跑（被 init 收养）。实测关掉脚本后 game_scarlett_m 与 wineserver 仍在。
 #   现在让游戏跑在独立会话里（setsid），脚本无论怎么退出都按进程组收尸。
+# 注意：这里**不能**重定向 stdout/stderr。游戏是 GUI 子系统，Proton 的 wine 本来就不给
+# 它建 console（GetStdHandle(STD_ERROR)=NULL），shim 靠重新打开宿主 fd 2 才能把日志写到
+# 这个终端上；一旦 `2>file` / `| tee`，那个 fd 就不是终端了，彩色日志随之消失。
 setsid timeout -k 10 "$TIMEOUT" wine "$EXE" &
 child=$!
 pgid=$child                      # setsid 后子进程就是新会话/进程组的组长
