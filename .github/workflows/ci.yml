@@ -8,7 +8,13 @@ concurrency:
 on:
   push:
     branches: [main]
+    # 只改 relay/（给对方的信件）不触发 CI：那类提交不碰代码，
+    # 每次都跑 8 分钟六个 job 纯属浪费，也会把真正要看的红/绿淹掉。
+    paths-ignore:
+      - 'relay/**'
   pull_request:
+    paths-ignore:
+      - 'relay/**'
   workflow_dispatch:
 
 jobs:
