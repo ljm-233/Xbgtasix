@@ -107,8 +107,35 @@ echo "== 前缀      $WINEPREFIX"
 echo "== 上限      ${TIMEOUT}s"
 cd "$PKG" || exit 2
 start=$(date +%s)
-timeout -k 10 "$TIMEOUT" wine "$EXE"
+
+# 为什么要 setsid + trap：
+#   原先直接 `timeout ... wine $EXE`，wine 和游戏与脚本**同一个进程组**。
+#   wine 对 SIGINT/SIGHUP 基本不响应，所以 Ctrl-C 或关终端时脚本退了、
+#   游戏还在跑（被 init 收养）。实测关掉脚本后 game_scarlett_m 与 wineserver 仍在。
+#   现在让游戏跑在独立会话里（setsid），脚本无论怎么退出都按进程组收尸。
+setsid timeout -k 10 "$TIMEOUT" wine "$EXE" &
+child=$!
+pgid=$child                      # setsid 后子进程就是新会话/进程组的组长
+
+cleanup() {
+  local sig=${1:-TERM}
+  if kill -0 "$child" 2>/dev/null || kill -0 -- "-$pgid" 2>/dev/null; then
+    kill -"$sig" -- "-$pgid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 -- "-$pgid" 2>/dev/null || break
+      sleep 0.3
+    done
+    kill -KILL -- "-$pgid" 2>/dev/null
+  fi
+  # wineserver 常常不随游戏退出；只收拾我们自己前缀下的那个
+  WINEPREFIX="$WINEPREFIX" wineserver -k 2>/dev/null
+}
+trap 'echo "== 收到中断，清理进程组 $pgid"; cleanup TERM; exit 130' INT TERM HUP
+trap 'cleanup TERM' EXIT
+
+wait "$child"
 rc=$?
+trap - EXIT INT TERM HUP
 elapsed=$(( $(date +%s) - start ))
 
 # ---- 结果 ------------------------------------------------------------------
