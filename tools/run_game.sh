@@ -150,5 +150,41 @@ if [ -f "$XBGTASIX_LOG" ]; then
   printf '   FATAL %s 条（进程没死说明被 VEH 接管）\n' "$(grep -ac 'FATAL 异常' "$XBGTASIX_LOG")"
   grep -a 'FATAL 异常' "$XBGTASIX_LOG" | tail -2 | sed 's/^/   /'
 fi
+
+# ---- 归档：每次启动留一份，别只留最后一次 -------------------------------------
+# 包内 xbgtasix.log 必须每次截断（否则上一跑的 consecutive 会混进统计），
+# 所以跑完把这一份复制到包内 logs/ 下，附带一份 .meta 记录这次是怎么跑的。
+if [ -f "$XBGTASIX_LOG" ]; then
+  archive_dir="$PKG/logs"
+  mkdir -p "$archive_dir" 2>/dev/null
+  stamp=$(date '+%Y%m%d-%H%M%S')
+  keep=${LOG_ARCHIVE_KEEP:-20}
+  base="$archive_dir/${stamp}-$(basename "$PKG" | cut -c1-16)"
+  if cp -f "$XBGTASIX_LOG" "$base.log" 2>/dev/null; then
+    {
+      echo "time       $stamp"
+      echo "package    $PKG"
+      echo "dll_dir    $DLL_DIR"
+      echo "timeout    $TIMEOUT"
+      echo "exit       0x$(printf '%08x' "$rc")"
+      echo "elapsed_s  $elapsed"
+      echo "present    $(grep -ao 'consecutive=[0-9]*' "$XBGTASIX_LOG" | tail -1 | cut -d= -f2)"
+      echo "submit     $(grep -ac 'ExecuteCommandLists' "$XBGTASIX_LOG")"
+      echo "fatal      $(grep -ac 'FATAL 异常' "$XBGTASIX_LOG")"
+      echo "lines      $(wc -l < "$XBGTASIX_LOG")"
+      echo "git        $(cd "$HERE" && git rev-parse --short HEAD 2>/dev/null)"
+      for f in xgameruntime xmem d3d12_xs AcpHal xapu chad xg_xs XCRDAPI; do
+        [ -f "$DLL_DIR/$f.dll" ] && printf 'sha256.%-12s %s\n' "$f" \
+          "$(sha256sum "$DLL_DIR/$f.dll" | cut -c1-16)"
+      done
+    } > "$base.meta" 2>/dev/null
+    echo "== 归档      $base.log"
+    # 只留最近 N 份，避免把 209 GB 的包塞满
+    ls -1t "$archive_dir"/*.log 2>/dev/null | tail -n +$((keep + 1)) | while read -r old; do
+      rm -f "$old" "${old%.log}.meta"
+    done
+  fi
+fi
+
 echo "== 还原包内原件：$0 --restore"
 exit 0
