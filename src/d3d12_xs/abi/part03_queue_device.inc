@@ -159,13 +159,21 @@ inline HRESULT present_one_plane(CommandQueueProxy* self, UINT plane_count,
         }
     }
 
-    if (!self->presentation) {
-        std::unique_ptr<PresentState> candidate(new (std::nothrow) PresentState);
-        if (!candidate) return E_OUTOFMEMORY;
-        hr = candidate->initialize(self->pc, queue_device.get(), desc);
-        if (FAILED(hr)) return hr;
-        self->presentation = std::move(candidate);
+    HWND replacement = nullptr;
+    if (self->presentation) {
+        hr = self->presentation->present(self->pc, source, desc, sync_interval);
+        if (hr != HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)) return hr;
+        replacement = find_visible_game_window();
+        if (!replacement) return hr;
+        xbgtasix::logf("[d3d12_xs] present 诊断：目标窗口失效，尝试改绑游戏窗口 hwnd=%p",
+                       static_cast<void*>(replacement));
     }
+
+    std::unique_ptr<PresentState> candidate(new (std::nothrow) PresentState);
+    if (!candidate) return E_OUTOFMEMORY;
+    hr = candidate->initialize(self->pc, queue_device.get(), desc, replacement);
+    if (FAILED(hr)) return hr;
+    self->presentation = std::move(candidate);
     return self->presentation->present(self->pc, source, desc, sync_interval);
 }
 

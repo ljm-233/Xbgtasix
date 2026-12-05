@@ -124,6 +124,32 @@ inline int check_present_x(ID3D12Device* xbox, ID3D12Device* native) {
     hr = present(queue.get(), 0, nullptr, nullptr);
     if (FAILED(hr) || IsWindow(window)) return fail("unbind and destroy the window", hr);
     std::puts("[t41] slots 30 and 32: one-plane texture copied to the same DXGI flip chain");
+
+    const auto create_game_window = [] {
+        return CreateWindowExW(0, L"Button", L"PresentX test", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               0, 0, 400, 224, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    };
+    HWND game_window = create_game_window();
+    if (!game_window) return fail("create the game's first window", HRESULT_FROM_WIN32(GetLastError()));
+    hr = present_full(queue.get(), 1, &full_plane, &params);
+    if (hr != S_OK || find_window()) return fail("present in the game's first window", hr);
+    if (!DestroyWindow(game_window)) return fail("destroy the game's first window");
+    hr = present_full(queue.get(), 1, &full_plane, &params);
+    if (hr != HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) || find_window()) {
+        return fail("leave a closed game window closed", hr);
+    }
+
+    HWND replacement = create_game_window();
+    if (!replacement) return fail("create the game's replacement window", HRESULT_FROM_WIN32(GetLastError()));
+    hr = present_full(queue.get(), 1, &full_plane, &params);
+    if (hr != S_OK || find_window()) return fail("resume in the game's replacement window", hr);
+    hr = present_full(queue.get(), 1, &full_plane, &params);
+    if (hr != S_OK) return fail("keep presenting in the replacement window", hr);
+    hr = present_full(queue.get(), 0, nullptr, nullptr);
+    if (FAILED(hr) || !IsWindow(replacement) || !DestroyWindow(replacement)) {
+        return fail("unbind without destroying the game's replacement window", hr);
+    }
+    std::puts("[t41] slot 32: recovered after the game replaced its presentation window");
     return 0;
 }
 

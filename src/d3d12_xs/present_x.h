@@ -185,20 +185,17 @@ inline BOOL CALLBACK find_game_window_proc(HWND hwnd, LPARAM param) {
     return TRUE;
 }
 
+inline HWND find_visible_game_window() {
+    GameWindowSearch search;
+    EnumWindows(&find_game_window_proc, reinterpret_cast<LPARAM>(&search));
+    return search.best;
+}
+
 // 等一小会儿再放弃：实测游戏窗口（Americas）约 8 秒出现、首次 Present 约 20 秒，
 // 顺序上安全；但仍留 2 秒重试窗口，避免慢机器上偶发回退成"两个窗口"。
-inline HWND find_game_window(UINT* client_w, UINT* client_h) {
+inline HWND find_game_window() {
     for (int attempt = 0; attempt < 20; ++attempt) {
-        GameWindowSearch search;
-        EnumWindows(&find_game_window_proc, reinterpret_cast<LPARAM>(&search));
-        if (search.best) {
-            RECT client{};
-            if (GetClientRect(search.best, &client)) {
-                if (client_w) *client_w = static_cast<UINT>(client.right - client.left);
-                if (client_h) *client_h = static_cast<UINT>(client.bottom - client.top);
-            }
-            return search.best;
-        }
+        if (HWND window = find_visible_game_window()) return window;
         Sleep(100);
     }
     return nullptr;
@@ -207,7 +204,7 @@ inline HWND find_game_window(UINT* client_w, UINT* client_h) {
 class PresentState {
 public:
     HRESULT initialize(ID3D12CommandQueue* queue, ID3D12Device* device,
-                       const D3D12_RESOURCE_DESC& source) {
+                       const D3D12_RESOURCE_DESC& source, HWND game_window = nullptr) {
         xbgtasix::logf("[d3d12_xs] present 诊断：PresentState::initialize 开始 %ux%u fmt=%d",
                        static_cast<unsigned>(source.Width), source.Height,
                        static_cast<int>(source.Format));
@@ -225,11 +222,13 @@ public:
         // 优先用游戏自己的窗口：PresentX 不带 HWND，自己建窗口会在屏幕上多出
         // 第二个窗口，尺寸也与游戏窗口对不上。找不到才回退（t41 这类独立进程
         // 本来就没有游戏窗口，走的就是回退路径，行为与以前一致）。
-        UINT game_w = 0, game_h = 0;
-        target_ = find_game_window(&game_w, &game_h);
+        target_ = game_window ? game_window : find_game_window();
         if (target_) {
+            RECT client{};
+            GetClientRect(target_, &client);
             xbgtasix::logf("[d3d12_xs] present 诊断：复用游戏窗口 hwnd=%p 客户区=%ux%u（纹理 %ux%u）",
-                           static_cast<void*>(target_), game_w, game_h,
+                           static_cast<void*>(target_), static_cast<UINT>(client.right - client.left),
+                           static_cast<UINT>(client.bottom - client.top),
                            static_cast<unsigned>(source.Width), source.Height);
         } else {
             hr = window_.open(static_cast<UINT>(source.Width), source.Height);
