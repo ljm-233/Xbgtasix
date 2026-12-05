@@ -1,0 +1,6 @@
+{
+  "rc": 53,
+  "expect": {
+    "class": "STARTUP_FAIL"
+  }
+}

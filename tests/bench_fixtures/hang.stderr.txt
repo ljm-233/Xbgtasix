@@ -1,0 +1,4 @@
+1000000 [x] start
+1000000 [d3d12_xs] DXGI Present consecutive=1 size=3840x2160 format=28
+4966627 [d3d12_xs] DXGI Present consecutive=120 size=3840x2160 format=28
+8966587 [d3d12_xs] DXGI Present consecutive=240 size=3840x2160 format=28

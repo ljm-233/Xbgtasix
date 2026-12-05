@@ -1,0 +1,8 @@
+{
+  "rc": 124,
+  "end_us": 1800000,
+  "expect": {
+    "class": "INVALID_NO_RENDER",
+    "c_last": null
+  }
+}

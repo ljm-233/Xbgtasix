@@ -23,6 +23,8 @@ jobs:
           python-version: "3.12"
       # 用合成样本验证 rpf9_probe / rpf_carve / shader_stats / match_texture / analyze_exe
       - run: python tools/selftest_tools.py
+      # 基准解析/分类内核：8 个 fixture，不依赖 GPU 与游戏包（issue #2 的 MVP 第 1 步）
+      - run: python tools/bench.py selftest --verbose
 
   docs-links:
     name: 文档相对链接

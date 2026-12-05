@@ -1,0 +1,12 @@
+{
+  "rc": 124,
+  "end_us": 21266467,
+  "expect": {
+    "class": "VALID_TIMEOUT",
+    "c_last": 600,
+    "F": 599,
+    "bucket": "30",
+    "R_total": 30.0,
+    "R_median": 30.0
+  }
+}

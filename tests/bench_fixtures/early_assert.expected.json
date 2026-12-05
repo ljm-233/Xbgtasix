@@ -1,0 +1,7 @@
+{
+  "rc": 5,
+  "end_us": 500200,
+  "expect": {
+    "class": "EARLY_ASSERT"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "rc": 1,
+  "expect": {
+    "class": "INVALID_NO_LOG"
+  }
+}

@@ -1,0 +1,7 @@
+1000000 [xbgtasix] 已安装异常钩子（XBGTASIX_VEH=1）
+1000000 [d3d12_xs] DXGI Present consecutive=1 size=3840x2160 format=28
+4966627 [d3d12_xs] DXGI Present consecutive=120 size=3840x2160 format=28
+8966587 [d3d12_xs] DXGI Present consecutive=240 size=3840x2160 format=28
+12966547 [d3d12_xs] DXGI Present consecutive=360 size=3840x2160 format=28
+16966507 [d3d12_xs] DXGI Present consecutive=480 size=3840x2160 format=28
+20966467 [d3d12_xs] DXGI Present consecutive=600 size=3840x2160 format=28

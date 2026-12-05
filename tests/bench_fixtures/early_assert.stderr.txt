@@ -1,0 +1,2 @@
+500000 [xbgtasix] 这是断点指令：通常是游戏自己的断言失败
+500100 [xbgtasix] FATAL 异常 0xC000001D at game_scarlett_master.exe+0x5925915
