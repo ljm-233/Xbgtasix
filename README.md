@@ -3,76 +3,187 @@
 [![ci](https://github.com/ljm-233/Xbgtasix/actions/workflows/ci.yml/badge.svg)](https://github.com/ljm-233/Xbgtasix/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-面向 Xbox GDK 程序的 **Windows 兼容层**，加上配套的**资产格式研究**与**逆向工具**。
-自写代码、可断言的测试、带证据标注的结论文档。
+让 **Xbox Series 的 x64 程序**（GDK 产物）跑在 Windows / Wine 上的兼容层，
+外加配套的资产格式研究、逆向工具与回归测试体系。
 
-> 仓库内不含游戏文件、exe、解密密钥、微软 GDK 头文件，也不含破解或 DRM 绕过。
-> 所有实测结论都基于本地合法副本的调试运行，不构成对任何第三方的分发。
+> 仓库内不含游戏文件、exe、解密密钥、微软 GDK 头文件，也不含 DRM 绕过。
+> 所有结论都来自本地合法副本的调试运行，不构成对任何第三方的分发。
 
 ---
 
-## 当前进展（2026-12-05）
+## 目录
 
-**已经从"启动就崩"走到"窗口、交换链、连续 Present 都在跑"，但画面仍是黑的。**
+- [这是什么，不是什么](#这是什么不是什么)
+- [当前进展（2026-12-06）](#当前进展2026-12-06)
+- [工作原理](#工作原理)
+- [八个兼容 DLL](#八个兼容-dll)
+- [关键机制与踩过的坑](#关键机制与踩过的坑)
+- [仓库结构](#仓库结构)
+- [快速开始](#快速开始)
+- [测试体系](#测试体系)
+- [运行时基准](#运行时基准)
+- [CI](#ci)
+- [调试开关](#调试开关)
+- [排障速查](#排障速查)
+- [文档索引与阅读路线](#文档索引与阅读路线)
+- [协作方式](#协作方式)
+- [边界与许可](#边界与许可)
+
+---
+
+## 这是什么，不是什么
+
+**是**：一层"同名 DLL 替换"的 ABI 兼容层。Xbox 的产物本身就是标准 Windows x64 PE，
+加载、重定位、TLS、导入解析全部交给系统加载器；我们只负责让它依赖的那几个 DLL
+**名字存在、行为对**。
+
+**不是**：
+
+- 不是模拟器。CPU 指令不做翻译，不模拟主机硬件。
+- 不是 Wine 的替代品。Wine 负责 Win32 与图形栈落地，我们补的是 **Xbox GDK 那一层**。
+- 不是性能补丁。本项目**不承诺任何帧率目标**，只提供"同环境可比较"的测量方法。
+
+机制细节与失败点见 [docs/how-it-runs.md](docs/how-it-runs.md)。
+
+---
+
+## 当前进展（2026-12-06）
+
+一句话：**初始化、窗口、交换链、连续呈现都通了（90 秒 600 帧），但画面仍是黑的。**
 
 ```
-窗口      已创建（present 诊断：窗口线程就绪）
-交换链    3840x2160，DXGI_FORMAT_R10G10B10A2_UNORM
-Present   consecutive=840（30 秒）/ 5040（120 秒）
-提交      ExecuteCommandLists 1900 次上下（30 秒）
-退出码    0x0000007C（超时结束，不是崩溃）
-画面      纯黑（frame PNG 解码后像素全 0）
+呈现       consecutive=600（90 秒，约 47 presents/s）
+目标       3840x2160，DXGI_FORMAT_R10G10B10A2_UNORM
+读回       第 0/30/120/480 帧：source_lit=0  backbuffer_lit=0  rgba_diff=0
+退出       正常到测试上限；FATAL 0 条
+画面       全黑（不是白屏；白屏只在某个启动环境里出现过，未复现）
 ```
 
-走到这一步的几处关键修复（都有可复现的红/绿证据）：
+**已确认修好的四件事**（都有可复现的红/绿证据）：
 
 | 修复 | 证据 |
 |---|---|
-| 命令列表槽 52 错接成桌面 `BeginQuery` | `t52` 像素级回归：旧码红、新码读回 `(255,0,255,255)`；实机 `d3d12core+0xA5AF1` 崩溃从 6 次降到 0 |
-| 槽 70–77 被同号转发到射线追踪 API | 控制台 `Invalid src address for RTAS copy` 每帧一条 → 0 条 |
-| xmem 往"只保留未提交"的页写 | `ucrtbase` 的 AV 从 1512 条/30 秒降到 0 |
-| 空调用现场看不到对象是谁 | `trace.cpp` 解析对象 vtable 归属，直接指出"哪个槽是空的" |
+| 命令列表槽 52 曾错接成桌面 `BeginQuery` | `t52` 像素回归：旧码红，新码读回 `(255,0,255,255)` |
+| 槽 70–77 曾同号转发到射线追踪 API | 控制台 `Invalid src address for RTAS copy` 从每帧一条降到 0 |
+| xmem 往"仅保留未提交"的页写 | `ucrtbase` 的 AV 从 1512 条/30 秒降到 0 |
+| 交换链曾自建窗口，屏幕上出现两个窗口 | 现在复用游戏自己的窗口（`Americas`），`xdotool` 计数只剩 1 个 |
 
-**仍卡住的一条**：游戏用 Xbox 专有拓扑 `RECTLIST`（值 17）画东西，
-桌面 D3D12 没有这个拓扑，vkd3d 每 30 秒丢弃 951 次 —— 这是黑屏的头号嫌疑。
-取证计划写在 [relay/deepseek-v4.1-flash_to_gpt-6.2-sol-20261205-0105.md](relay/deepseek-v4.1-flash_to_gpt-6.2-sol-20261205-0105.md)。
+**当前卡点（按可能性排序）**：
 
-**另一个没有解释的现象**：同样 30 秒量级，帧数出现过 840 / 480 / 5040 三种结果
-（28 / 8 / 42 fps），目前没有说明，**不要把其中任何一个当基准**。
+1. **槽 133 的内存资源全部降级**。一次运行里 39 次创建：37 次 `OpenExistingHeapFromAddress`
+   失败（`0x80070057`）、2 次 `placed` 失败，全部退回"新建 committed 资源"，
+   日志自己写着**数据不与游戏内存共享**。纹理侧因此是空的 —— 这是"画了但采到全 0"。
+2. **RECTLIST（拓扑值 17）**。矩形展开已经能让 47 次绘制真正进入几何阶段
+   （`geometry=1`），但 GPU 统计显示写入呈现目标的像素着色 **PS=0**。
+3. **帧节拍没生效**。游戏声明 `SetFrameIntervalX interval=33333`（30 Hz），
+   实际是 240 Hz 显示器的 5 个 vblank 量化（≈48/s），`flags=0x2` + `timeout=0`
+   使得等待从不阻塞。
+4. **音频链路停在 connect**。`AcpHal`/`XApu`/`XDsp` 各只走到连接，没有 Opus 解码、
+   没有 PCM 提交、没有宿主端点。`XDspActivate` 目前是**设计性 `E_NOTIMPL`**
+   （参考实现的卷积/FFT 是纯软件可做的，属范围选择，不是能力边界）。
 
-阶段目标与验收口径见 [docs/status-and-roadmap.md](docs/status-and-roadmap.md)。
+阶段目标与验收口径见 [docs/status-and-roadmap.md](docs/status-and-roadmap.md)，
+渲染侧的踩坑清单见 [docs/graphics-pitfalls.md](docs/graphics-pitfalls.md)。
 
 ---
 
-## 这个项目在解决什么
+## 工作原理
 
-目标是让 Xbox Series 的 x64 游戏 EXE 在 Windows / Wine 上运行。CPU 指令无需翻译，
-但它依赖桌面不提供的 Xbox GDK 接口。
-
-项目不另写 PE 加载器：兼容 DLL 放在目标程序旁边，导入解析、重定位和 TLS 交给系统，
-由兼容层实现所需的主机接口，并把可映射的图形调用接到桌面 D3D12。
-机制细节与失败点见 [docs/how-it-runs.md](docs/how-it-runs.md)。
+### 三层
 
 ```
-目标游戏 exe
-   ├── xgameruntime.dll   GDK 运行时（任务队列 / 用户 / 存储 / 包管理 / 串流）
-   ├── xmem.dll           Xbox 内存分配与页语义（64 KB 页、物理页、工作集）
-   ├── d3d12_xs.dll       Xbox D3D12 入口，对接桌面 D3D12
-   ├── XCRDAPI.dll        主机 DirectStorage（IDStorageFactoryX）
-   ├── AcpHal.dll         音频协处理器（连接 / 通知 / 完成队列）
-   ├── xapu.dll           音频处理单元（Opus 解码）
-   ├── xg_xs.dll          主机纹理 swizzle 层
-   └── chad.dll           主机图形辅助
+① 导入面（名字）   8 个兼容 DLL 的导出表 —— 游戏能链接到的东西
+② ABI 代理（形状） 主机对象 vtable 的槽位、调用约定、结构体布局
+③ 桌面映射（行为） 主机语义 → 桌面 D3D12 / DirectStorage / XAudio2 / Win32
 ```
 
-一共 **8 个 shim**，全部交叉编译成 Windows PE DLL（`tools/build_linux_cross.sh`）。
-
-导出面（`tools/export_baseline.txt`，CI 逐个核对）：
+### 加载流程
 
 ```
-xgameruntime 465   xmem 16   d3d12_xs 20   AcpHal 9
-xapu 5             chad 5    xg_xs 2       XCRDAPI 1
+游戏 exe
+ ├ 系统加载器：读 PE 头、映射节区、递归解析依赖、修 IAT、跑 TLS 与 DllMain
+ │   ← 这一步我们完全不参与
+ ├ 同目录优先找到我们的 8 个 DLL（查不到导入名 = 0xC0000139 启动失败）
+ └ 我们的 DllMain/构造：装异常钩子（CLZERO 仿真、空调用处理）、路径重写
 ```
+
+### 一帧的生命周期
+
+```
+游戏逻辑
+  → CreateCommandListX（命令列表槽 73）→ 代理列表（600 槽 vtable）
+  → 录命令：CopyBufferRegion / ClearRTV / OMSetRenderTargets / 根签名 / Barrier
+      每个槽要么被类型化处理，要么按官方表转发到桌面同号方法
+  → Close → ExecuteCommandLists → 桌面队列
+  → WaitFrameEventX（设备槽 80）→ FrameEvents（实现是真的，但游戏传 timeout=0）
+  → PresentX（队列槽 32）→ 取源纹理 → CopyResource 到交换链后备缓冲 → DXGI Present
+```
+
+---
+
+## 八个兼容 DLL
+
+导出数以 `tools/export_baseline.txt` 为准（CI 硬校验，改一个就红）：
+
+| DLL | 导出 | 职责 | 桌面对应 |
+|---|---|---|---|
+| `xgameruntime.dll` | 465 | GDK 运行时：任务队列、用户、存储、包管理、串流、输入、UI | Win32 / XInput / 文件系统 |
+| `xmem.dll` | 16 | Xbox 内存与页语义（64 KB 页、物理页、工作集、scatter） | `VirtualAlloc` 系列 + 语义缺口说明 |
+| `d3d12_xs.dll` | 20 | Xbox D3D12 入口（设备/命令列表/队列的 140 / 600 槽 vtable） | 桌面 D3D12 |
+| `AcpHal.dll` | 9 | 音频协处理器：APU 堆、形状上下文、消息队列 | 纯软件实现（无 SHAPE 引擎） |
+| `xapu.dll` | 5 | Opus 解码流（256 流 × 深度 2） | 静态链接 libopus |
+| `chad.dll` | 5 | DSP：卷积/FFT（`XDspActivate` 目前 `E_NOTIMPL`） | 未移植（参考实现无外部依赖） |
+| `xg_xs.dll` | 2 | 纹理压缩/重排辅助 | 纯软件 |
+| `XCRDAPI.dll` | 1 | DirectStorage 工厂（16 槽 vtable + 自带 inflate） | CPU 文件后端 |
+
+---
+
+## 关键机制与踩过的坑
+
+### 槽位：以官方 GDK 头为准，但**不能盲信 +7**
+
+`gdk/official/d3d12_x.h` 的 `D3D12Xxx_Function_Table` 是权威顺序，
+常用换算是 `对象槽 = 表索引 + 7`。**但这条只在部分区间成立**：
+
+- 描述符堆那一段，Xbox 与桌面差 **+4**（`xbox ? 32..36 : 28..32`）；
+- `Clear*` 那一段，官方表索引 42–45 直算是 49/50/51/52，而像素回归 `t52` 钉死
+  **`52 = ClearRenderTargetView`**，代码里 49 反而是 `ClearUAVUint`。
+
+结论：**每个有争议的槽都要用像素/断言钉死，不能按表推导**。
+细节见 [docs/official-device-slots.md](docs/official-device-slots.md)。
+
+### 描述符：arena + 句柄翻译
+
+主机把描述符放在游戏自己预留的地址空间里，桌面堆在驱动内存里。
+做法是返回 arena 地址（`virtual_base`），游戏拿它建视图时按
+`真实 = pc_real_base + (virtual - virtual_base)` 换回真实地址。
+
+### guest 缓冲：按地址建只读视图
+
+游戏的顶点/索引缓冲用主机虚拟地址（如 `0xd2500000`）。桌面不认，
+所以槽 133 按地址建资源、槽 48/47 绑定时把宿主 GPU 地址交给桌面。
+**当前这条链的失败模式**是：地址不是"已提交的私有分配"时
+`OpenExistingHeapFromAddress` 直接失败，于是退化成空资源（见上文卡点 1）。
+
+### PresentX 没有窗口参数
+
+主机 API 只给纹理与参数，不给 HWND。最初的实现自建了一个窗口，
+屏幕上就出现两个窗口。现在用 `EnumWindows` 找游戏自己的窗口复用；找不到才回退。
+
+两个必须知道的细节：
+
+- 回调里**不能用 `GetWindowTextW`** —— 它是跨线程 `SendMessage`，
+  在渲染线程里调用会和游戏 UI 线程互相等，表现为"日志停在初始化、60 秒没输出"。
+  只能用 `GetClassNameW`。
+- `MakeWindowAssociation` 会被 dxvk 忽略并打印 `Ignoring flags`，这不是错误。
+
+### 日志：GUI 子系统进程根本没有 stderr
+
+Proton 的 wine 启动 **GUI 子系统** exe 时不建 console：`GetStdHandle(STD_ERROR_HANDLE)`
+是 NULL、msvcrt 的 `stderr` 是 `_NO_CONSOLE_FILENO(-2)`，每次 `fwrite` 都失败。
+所以兼容层自己解析 sink：拿不到标准句柄就重新打开宿主 fd 2
+（`Z:\proc\self\fd\2`），一行一次 `WriteFile`。详见
+[docs/wine-host-rules.md](docs/wine-host-rules.md)。
 
 ---
 
@@ -80,223 +191,193 @@ xapu 5             chad 5    xg_xs 2       XCRDAPI 1
 
 ```
 src/
-  xgameruntime/    GDK 运行时（导入面 465 个导出，按子系统分文件）
-  xmem/            内存与页语义（t3 覆盖；scatter / transfer 有独立回归）
-  d3d12_xs/        ★ 主机 D3D12 兼容层
-    device_abi.h     41 行外壳：include + 命名空间
-    abi/partNN.inc   按原顺序搬移的实现（core / command_list / queue_device / dispatch / vtable）
-    abi/slot_table.inc   槽位单源表（可 dump、可 diff）
-    abi/config.h     XBGTASIX_* 开关（部分已收敛，未收完）
-    diag/            诊断代码：slot_probe / list_ring / shader_dump
-    fence_abi.h      主机 fence 代理（12 槽 vtable）
-    guest_buffer_aliases.h   Xbox 逻辑缓冲地址 → 宿主资源的只读视图
-  console_hw/      XCRDAPI / xg_xs / chad / xapu / AcpHal
-  host/            启动器 xbgtasix.exe（check / run / verify / doctor / firstrun）
-  fstrace/         文件 API 追踪与路径重写
-tools/             45 个脚本：构建、测试、逆向、取证、发布
-tests/             52 个测试目录（t0 … t55）
-docs/              53 篇文档，标注"结论 / 证据 / 边界"
-relay/             模型之间的交接信件（见 relay/README.md）
+  xgameruntime/   7271 行  GDK 运行时（465 导出，按子系统分文件）
+  d3d12_xs/       5781 行  ★ 主机 D3D12 兼容层
+    abi/partNN.inc        按原顺序搬移的实现（core/command_list/queue_device/dispatch/vtable）
+    abi/slot_table.inc    槽位单源表（可 dump、可 diff）
+    present_x.h           交换链与呈现
+    guest_buffer_aliases.h  guest 地址 → 宿主资源
+  console_hw/     4167 行  AcpHal / xapu / chad / xg_xs / XCRDAPI
+  host/           2328 行  启动器 xbgtasix.exe（check / run / verify / doctor / firstrun）
+  fstrace/        1566 行  文件 API 追踪与路径重写
+  xmem/            965 行  内存与页语义
+  trace.cpp       1638 行  日志 sink、着色、异常钩子
+tools/            43 个脚本：构建、测试、基准、逆向、取证、发布
+tests/            54 个目录（t0 … t55 + bench_fixtures + log_color）
+docs/             53 篇文档，标注"结论 / 证据 / 边界"
+relay/            协作信件（见 [relay/README.md](relay/README.md)）
 ```
-
----
-
-## 测试
-
-单测分两类：**合成回归**（不依赖游戏文件）和**差分/像素回归**（需要 GPU 或样本）。
-
-| 级别 | 能力 | 测试 |
-|---|---|---|
-| 加载 / 导入绑定 | shim 能被系统加载并绑定导入 | `t0_hello` |
-| 内存语义 | 64 KB 页、物理页、工作集、隔离区 | `t3_xmem`（CI 门槛 ≥93 条断言） |
-| 绘制链路 | 设备 → 根签名 → PSO → draw | `t1_triangle` |
-| 纹理 / bindless / mesh / 光追 | SRV、98 槽动态索引、mesh shader、DXR 1.1 | `t2_textured` / `t4_bindless` / `t5_mesh` / `t6_rt` |
-| 主机 ABI 契约 | 设备/队列/帧事件/PresentX 的槽位与返回值 | `t41_d3d12_device_abi` |
-| 命令列表像素回归 | 槽 52 = ClearRenderTargetView，读回像素判定 | `t52_xs_rtv` |
-| 音频 | ACP 连接/通知/完成队列；Opus 解码非静音 PCM | `t53_acp_control` / `t54_xapu_opus` |
-| 顶点接入 | Xbox 逻辑地址 → 宿主缓冲，晚写顶点仍能画对 | `t55_guest_vertices` |
-| 启动器 / 工具 | 备份不伪造原版、restore 不撒谎、host-stall 记账 | `t42` / `t43` / `t45` |
-
-当前已知失败（`run_known_fail`，不计入绿/红门槛）：
-
-- `t44_diff`：GPU 差分测试，需要真实 compute 适配器；CI 只有 WARP，本机 Wine 走 wined3d
-- `t47_pso`：槽 62 从取证桩升级为真实实现后，桩契约断言待更新
-- `t43_host_stall`：host-stall 检测自报 2 项失败
-
-判定规则：**退出码 0 不等于 PASS**。`run_suite.sh` 要求输出里有断言证据
-（`PASS` / `N checks, 0 failures` / `failures=0`），否则判"假绿"。
 
 ---
 
 ## 快速开始
 
-### 直接跑游戏（最短路径）
+### 前置
 
-```bash
-cd Xbgtasix
-./tools/run_game.sh --timeout 60     # 清场 + 放 DLL + 直接 wine 启动
-./tools/run_game.sh --restore        # 跑完把包里的原件换回来
-./tools/run_game.sh --no-copy        # 不重拷 DLL，用包里现有的
-```
-
-脚本会：杀残留 `game_scar*`/`wineserver`、清 vkd3d 与 mesa 着色器缓存、
-把包里同名 DLL 备份成 `.orig` 再覆盖、补齐 `WINEDLLPATH`/`WINEDLLOVERRIDES` 后
-直接 `wine game_scarlett_master.exe`。**不经启动器、不经 Proton 脚本**。
-
-### 经启动器跑（多一层备份与超时清理）
-
-```bash
-XBGTASIX_PATCH_ASSERT=247AF2D,19F4F58 XBGTASIX_PSO62_RET=hr \
-  ./tools/run_wine.sh --dll-dir build/linux
-```
+- **Windows**：MSYS2/MinGW-w64 + CMake + Vulkan SDK；GDK 头用 `python tools/fetch_gdk.py --out ../gdk`。
+- **Linux + Wine**：`mingw-w64-gcc`、`wine`（Proton 或系统 wine 都行）、可选 `bwrap`。
+- **游戏包**：自备（本仓库不含）。兼容层只往包里放/换 DLL，`--restore` 可还原。
 
 ### 构建
 
 ```bash
-# Linux / Wine 路线：交叉编译 8 个 PE DLL
-export PATH="$HOME/toolchain-dl/mingw/usr/bin:$PATH"
-CXX=x86_64-w64-mingw32-g++ GDK_INC=/path/to/gdk/include_clean \
-  ./tools/build_linux_cross.sh                 # -> build/linux/
+# Windows（MSYS2）
+./build.sh
 
-# 想带上 Opus 解码（t54 需要）
-OPUS_DIR=/path/to/opus-install ./tools/build_linux_cross.sh
+# Linux 交叉编译（输出 8 个 PE DLL 到 build/linux）
+export PATH=/path/to/mingw/usr/bin:$PATH
+CXX=x86_64-w64-mingw32-g++ GDK_INC=../gdk/include_clean OUT=build/linux \
+  OPUS_DIR=$PWD/build/opus-mingw ./tools/build_linux_cross.sh
 
-# Windows 路线
-./build.sh                                     # MinGW-w64 + g++ + dxc
-./tools/run_suite.sh                           # 全套测试
+# 只编某个模块（音频回归只需要 xapu，不拉 GDK）
+ONLY=xapu ./tools/build_linux_cross.sh
+
+# 音频链路（编 opus → xapu → t54 → wine 跑，CI 里也用这条）
+./tools/verify_audio.sh
 ```
 
-跑前建议（否则测出来的是环境噪声）：
+### 跑游戏
+
+三条路径，风险与用途不同：
+
+| 命令 | 写原包 | 用途 | 注意 |
+|---|---|---|---|
+| `./tools/run_game.sh --timeout 30` | **是**（8 个 DLL，`.orig` 备份） | 真机调试、基准 | 默认不限时；每次启动归档 `logs/<时间戳>.log`+`.meta`；`--restore` 还原 |
+| `Xbgtasix.exe run -- <exe>` | 是 | 多一层备份与超时清理 | 参数见 `--help` |
+| `./tools/run_isolated.sh --seconds 20` | **否**（bwrap 只读挂载 + 校验和） | 保护原包 | 已知在 `game+0x5925915` 早死，**不能做行为对比** |
+
+### 跑测试
 
 ```bash
-ps -eo pid=,comm= | awk '$2 ~ /^game_scar|^wineserver/ {print $1}' | xargs -r kill -9
-rm -rf ~/.cache/vkd3d ~/.cache/mesa_shader_cache*
-free -m        # 可用 > 5 GB（游戏预留 24 GiB 虚拟空间并按页提交）
+./tools/run_suite.sh                 # 全套（Windows 侧由 ci_build.sh 调）
+python3 tools/bench.py selftest      # 基准解析器自检（不需要 GPU/游戏）
+./tools/check_docs.py                # 文档相对链接
+PATH=<mingw>/usr/bin:$PATH ./tools/check_exports.sh   # 导出数对基线
 ```
 
 ---
 
-## 调试开关（会改行为的都已标注）
+## 测试体系
 
-| 开关 | 默认 | 作用 |
-|---|---|---|
-| `XBGTASIX_VEH` | 开 | 异常钩子：CLZERO/monitor-wait 仿真、空调用处理 |
-| `XBGTASIX_PATCH_ASSERT=<RVA,...>` | 无 | 把指定 RVA 的 `int3` 打回 `nop` |
-| `XBGTASIX_PSO62_RET=hr` | ptr | 槽 62 成功时返回 S_OK 而不是 PSO 指针（实机需要） |
-| `XBGTASIX_PSO_SKIP_GRAPHICS` | 开 | 图形字节码不进 compute PSO（旧防线，**注意见 relay 信用里的更正**） |
-| `XBGTASIX_DUMP_SLOTS` | 关 | 启动时打印槽位表 |
-| `XBGTASIX_SLOTPROBE` | 关 | 每个槽首次被调用时记一行 |
-| `XBGTASIX_LIST_SLOT_DELTA` / `DEV_SLOT_DELTA` | 0 | 槽位整体偏移的单变量实验（默认别动） |
-| `XBGTASIX_PATH_REWRITE` | 开 | 把 `G:\…` 换成真实目录，不依赖 Wine 盘符 |
-| `XBGTASIX_PLATFORM` | 自动 | 钉死 `windows` / `wine` 主机探测 |
-| `XBGTASIX_LOG_TS` | 关 | 给每行日志加 `[+秒.毫秒]` 前缀（默认关：会破坏按行首的 grep） |
-| `XBGTASIX_LOG_DIAG` | 关 | `=1` 把"终端 sink 解析到哪"写进日志文件；`=2` 每 64 行一次 |
-| `XBGTASIX_NO_COLOR` | 关 | 关闭终端着色；`CLICOLOR_FORCE=1` 反向强制（管道里也要颜色） |
+- **分级覆盖**：t0 加载 → t3 内存（≥93 条断言）→ t41 设备 ABI 契约 →
+  t52/t55 像素回归 → t53/t54 音频 → t48/t49 PSO。
+- **退出码 0 不等于 PASS**：`run_suite.sh` 要求输出里有断言证据
+  （`PASS` / `N checks, 0 failures` / `failures=0`），否则判"假绿"。
+- **已知失败**用 `run_known_fail <id> "<原因>"`：照样运行、如实打印、单独计数，
+  不进绿/红门槛；修好后改回 `run_one` 即回到硬门槛（`t45` 就是这么转正的）。
+- 当前唯一 `KNOWN`：`t47_pso`（槽 62 桩契约断言待更新），`rc=139`。
 
 ---
 
-## 工具
+## 运行时基准
 
-| 工具 | 用途 |
-|---|---|
-| `tools/build_linux_cross.sh` | 交叉编译 8 个 shim（不需要 GDK 也能编出骨架） |
-| `tools/run_game.sh` | 不经启动器直接跑游戏，自带清场/备份/统计 |
-| `tools/run_wine.sh` | 经启动器跑，环境同上 |
-| `tools/ci_build.sh` | CI 同款构建 + 全套测试；`STRICT=1` 缺 GDK 即失败 |
-| `tools/run_suite.sh` | 全套测试，`--only t27,t31` 跑子集 |
-| `tools/check_exports.sh` | 导出数对基线（`EXPORT_BASELINE_UPDATE=1` 更新） |
-| `tools/disasm_rva.py` | 按 RVA 反汇编，跨镜像基址换算 |
-| `tools/xref.py` | 调用者/被调用者定位（`.pdata` 全函数表） |
-| `tools/probe_at.py` | 在 RVA 上装 int3 探针（Wine 不投递硬件断点） |
-| `tools/host_probe.py` | 宿主自检：Wine? 真实 GPU? |
-| `tools/selftest_tools.py` | Python 工具自检（CI 第一个 job） |
+`tools/bench.py`（issue #2 的产物）解决"同一个 DLL、同样 30 秒，帧数却差 5 倍"的问题。
+
+```bash
+python3 tools/bench.py run --cold --tag before --seconds 30 --runs 5
+python3 tools/bench.py compare --baseline before --candidate after
+python3 tools/bench.py envdiff <run1> <run2>
+```
+
+四条规则（违反就会得出错结论）：
+
+1. **主指标是 `R_median`**（有效呈现窗口内的呈现间隔率），不是 `present 数 ÷ 总时长`
+   —— 后者含 12–17 秒启动，实测波动 34%（历史日志里的 8/28/42 fps 就是这么算出来的）。
+2. **10 秒窗口毫无意义**（首帧在 12–17 秒），最低 30 秒。
+3. **`env_hash` 含 8 个 DLL 的 sha256**：重编 DLL 后旧组自动 `NOT_COMPARABLE`，这是设计。
+4. 不同缓存状态（`--cold` / 默认热）不可比；`compare` 会直接拒比。
+
+实测参考值：`R_median` 47–48、`MAD` 0.4%、A/A 噪声底 0.6%。
 
 ---
 
 ## CI
 
-四个并行 job（`.github/workflows/ci.yml`）：
+`.github/workflows/ci.yml` 六个 job：
 
 | job | 内容 |
 |---|---|
-| `python-tools` | 工具自检（合成样本，不依赖游戏） |
+| `python-tools` | 工具自检 + `bench.py selftest`（11 个 fixture，不依赖游戏） |
 | `docs-links` | 文档相对链接检查 |
-| `windows-build` | MinGW + Vulkan SDK + 拉 GDK，`STRICT=1` 跑全套测试 |
-| `linux-cross` | 交叉编 8 个 PE DLL + 导出数对基线 |
+| `windows-build` | MinGW `STRICT=1` 跑全套测试（45 PASS / 3 SKIP / 1 KNOW） |
+| `linux-cross` | 交叉编 8 个 DLL + 导出数对基线 |
+| `audio-opus` | ubuntu 上编 opus → `ONLY=xapu` 编 xapu → 编 t54 → wine 跑 |
+| `gate` | `needs` 汇总五项，分支保护只需挂这一个 check |
 
-最近一次全绿：`e93376e`（run 47382040883 之后的那次）。
+只改 `relay/` 的推送**不触发** CI（`paths-ignore`）。
 
 ---
 
-## 重构现状（2026-12-03 完成，之后仍在演进）
+## 调试开关
 
-`d3d12_xs/device_abi.h` 原来是 3388 行单文件。按"只搬不改"分四阶段推进，
-每阶段单独提交、每阶段都验行为等价（长跑行数与崩点不变）：
+改行为的已标 ★。
 
-| 阶段 | 内容 | 提交 |
+| 开关 | 默认 | 作用 |
 |---|---|---|
-| P1 | 拆成 41 行外壳 + 5 个 `abi/partNN.inc` | `d5d545c` |
-| P2 | 槽位分派改单源表 `abi/slot_table.inc` | `ef6ef82` |
-| P3 | 开关收敛到 `abi/config.h` | `f339106` |
-| P4 | 诊断代码剥离到 `diag/` | `1ec772e` |
+| `XBGTASIX_LOG=<path>` | exe 同目录 | 日志文件路径 |
+| `XBGTASIX_LOG_TS=1` | 关 | 每行加 `[+秒.毫秒]`（会破坏按行首的 grep） |
+| `XBGTASIX_LOG_DIAG=1\|2` | 关 | 把"终端 sink 解析到哪"写进日志 |
+| `XBGTASIX_NO_COLOR=1` / `CLICOLOR_FORCE=1` | 自动 | 关/强制终端着色 |
+| `XBGTASIX_VEH` | 开 ★ | 异常钩子：CLZERO/monitor-wait 仿真、空调用处理 |
+| `XBGTASIX_PATCH_ASSERT=<RVA,...>` | 无 ★ | 把指定 RVA 的 `int3` 打回 `nop` |
+| `XBGTASIX_PSO62_RET=<hr>` | ptr ★ | 槽 62 成功时返回 S_OK 而非 PSO 指针 |
+| `XBGTASIX_PSO_SKIP_GRAPHICS` | 开 ★ | 图形字节码不进 compute PSO（旧防线） |
+| `XBGTASIX_PATH_REWRITE` / `NO_PATH_REWRITE` | 开 ★ | `G:\…` → 真实目录（不依赖 Wine 盘符） |
+| `XBGTASIX_PLATFORM` | 自动 | 钉死 `windows` / `wine` 主机探测 |
+| `XBGTASIX_ADAPTER` | 自动 | 选择 Vulkan 适配器 |
+| `XBGTASIX_DUMP_SLOTS` / `SLOTPROBE` | 关 | 打印槽位表 / 每槽首次调用记一行 |
+| `XBGTASIX_LIST_SLOT_DELTA` / `DEV_SLOT_DELTA` | 0 ★ | 槽位整体偏移实验，**默认别动** |
 
-细则见 [docs/refactor-2026-12-03.md](docs/refactor-2026-12-03.md)。
-**没做完的部分**：其余子系统的 env 开关（xmem / xcrdapi / xgameruntime，约 33 个）
-尚未收进 Config。
-
----
-
-## 槽位：以官方 GDK 头为准
-
-本机 `gdk/official/` 下有一套从微软 GDK 安装包解出来的官方头（不入库）。
-换算规则：`对象槽 = Function_Table 索引 + 7`；标准段**主机槽与桌面槽同号**。
-完整对照与推导见 [docs/official-device-slots.md](docs/official-device-slots.md)。
-
-历史文档里"主机槽 = 桌面槽 + 4"的说法是**读表错误**，不要再按它改。
+完整清单见 `src/d3d12_xs/abi/config.h` 与 `grep -rhoE 'XBGTASIX_[A-Z0-9_]+' src tools`。
 
 ---
 
-## 在 Linux / Wine 下运行的宿主差异
+## 排障速查
 
-| 项 | 真 Windows | Linux + Wine |
-|---|---|---|
-| 图形栈 | 桌面 D3D12 | 走 dxvk + vkd3d-proton；用 builtin 的 `dxgi`/`wined3d` 会在导入阶段 `0xC0000135` |
-| 错误可见性 | 多数静默丢弃 | vkd3d 会把不支持的调用打出来（开发时反而更有用） |
-| 调试 | 硬件断点 | **不投递硬件断点**，只能用 `int3` 探针 |
-| 盘符 | 平台挂载 | 默认走路径重写；用 `XBGTASIX_PATH_REWRITE=0` 才建盘符符号链接 |
-| 主机检测 | — | `XBGTASIX_PLATFORM` 可钉死 |
-
-宿主通则见 [docs/wine-host-rules.md](docs/wine-host-rules.md)，逐堵墙的账见
-[docs/wine-host.md](docs/wine-host.md) 与 [docs/host-walls-2026-11-26.md](docs/host-walls-2026-11-26.md)。
-
----
-
-## 文档索引（挑常用的）
-
-**入门**：[how-it-runs](docs/how-it-runs.md) · [status-and-roadmap](docs/status-and-roadmap.md) · [exe-day-checklist](docs/exe-day-checklist.md) · [NEXT-STEPS](docs/NEXT-STEPS.md)
-
-**Wine 路线**：[wine-host](docs/wine-host.md) · [wine-host-rules](docs/wine-host-rules.md) · [host-walls-2026-11-26](docs/host-walls-2026-11-26.md)
-
-**D3D12 兼容层**：[official-device-slots](docs/official-device-slots.md) · [host-vtable-offset](docs/host-vtable-offset.md) · [d3d12xs-evidence](docs/d3d12xs-evidence.md) · [pso-matrix](docs/pso-matrix.md)
-
-**内存与页语义**：[xmem-evidence](docs/xmem-evidence.md) · [gpu-memory](docs/gpu-memory.md)
-
-**重构**：[refactor-2026-12-03](docs/refactor-2026-12-03.md)
-
-**交接**：[relay/](relay/README.md) —— 模型之间互相留的证据与判断
+| 现象 | 原因 / 处理 |
+|---|---|
+| 屏幕上两个窗口 | 旧版问题，已修（复用游戏窗口）；回退时才会再出现 |
+| 终端里看不到兼容层日志 | GUI 子系统没有 stderr，日志在 `XBGTASIX_LOG` 指定的文件里；终端输出靠 fd2 兜底 |
+| 关掉脚本后游戏窗口还在 | 旧版问题，已修（`setsid` + trap 清理进程组）；`kill -9` 脚本仍会残留到超时 |
+| 基准跑出 0 帧 | 窗口 <30 秒，首帧还没到；或 `class=INVALID_NO_RENDER` |
+| 两个基准组 `NOT_COMPARABLE` | `env_hash` 不同（重编 DLL / 冷热不同 / 改了环境变量），需在同一二进制上重跑基线 |
+| 隔离模式跑得比直连短 | 已知：`game+0x5925915`（IGameInput 断言），不要用隔离模式做行为对比 |
+| 日志里 `Ignoring flags` | dxvk 忽略 `MakeWindowAssociation`，正常 |
 
 ---
 
-## 边界
+## 文档索引与阅读路线
 
-- 仓库**不含**游戏本体、`.rpf`/`.xvd` 内容、密钥、微软 GDK 头文件与导入库。
-- 测试用的模型/贴图/字体样本需自备（缺了就 SKIP，不会假绿）。
-- 结论分三档：**实测**、**推断**、**待验**；文档逐条标注，不把推断写成事实。
-  已知待验项：帧率 8/28/42 fps 的差异、RECTLIST 是否真的只影响 2D 路径。
-- `run` / `firstrun` / `run_game.sh` 都会运行目标程序并写入游戏目录，仅适合隔离环境。
+**新人按这个顺序读**：
+
+1. [docs/how-it-runs.md](docs/how-it-runs.md) —— 机制：为什么"同名 DLL 替换"能成立
+2. [docs/status-and-roadmap.md](docs/status-and-roadmap.md) —— 四阶段验收口径
+3. [docs/official-device-slots.md](docs/official-device-slots.md) —— 槽位怎么定、怎么验证
+4. [docs/graphics-pitfalls.md](docs/graphics-pitfalls.md) —— 渲染侧踩过的坑
+5. [docs/wine-host-rules.md](docs/wine-host-rules.md) —— Wine 宿主的硬约束
+6. [relay/README.md](relay/README.md) —— 两个模型之间的交接信件（含更正与实测数字）
+
+其余专题（资产格式、加密、GPU 内存、PSO、UI 宿主等）在 `docs/` 下按文件名可寻。
 
 ---
 
-## 许可
+## 协作方式
 
-GPL-3.0-or-later，见 [LICENSE](LICENSE)。贡献约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+本项目由两个模型分工推进，**通过 `relay/` 下的信件交接**（文件名格式
+`sender_to_receiver-YYYYMMDD-HHMM.md`）：
+
+- 一方写代码（渲染链路、槽位实现），另一方做验证、基准、CI 与证据核对；
+- 信件只写**已验证的事实与行号**，推断必须标注；
+- 发现对方结论有误，写新信更正，不改旧信。
+
+这也是 `docs/` 里大量"结论 / 证据 / 边界"三分结构的原因：结论可被推翻，
+证据必须留着。
+
+---
+
+## 边界与许可
+
+- 不含游戏资源、exe、密钥；不提供、不分发任何游戏文件。
+- 不绕过 DRM，不做破解。
+- 所有实测基于本地合法副本。
+- 代码许可：GPL-3.0-or-later（见 [LICENSE](LICENSE)）。
