@@ -38,7 +38,7 @@ jobs:
   windows-build:
     name: Windows 构建 + 测试
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -137,6 +137,80 @@ jobs:
             build/xbgtasix.log
           if-no-files-found: ignore
 
+  audio-opus:
+    name: 音频 Opus 回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装交叉编译器与 wine
+        run: |
+          sudo apt-get update -qq
+          # 只装 wine64：wine 元包会拉 i386 依赖，慢一倍而且这里用不到
+          sudo apt-get install -y -qq g++-mingw-w64-x86-64 cmake wine64
+
+      - name: 缓存 opus 源码与已编好的前缀
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/opus-cache
+            build/opus-mingw
+          key: opus-1.6.1-mingw-${{ runner.os }}
+
+      - name: 构建并验证音频链路（tools/verify_audio.sh）
+        shell: bash
+        run: |
+          # 脚本内部负责：编 opus → 编 shim（xapu 带 opus）→ 单独编 t54 →
+          # 部署 libwinpthread → wine 跑并断言 PASS。
+          CXX=x86_64-w64-mingw32-g++ bash ./tools/verify_audio.sh
+
+      - name: 音频摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### 音频 Opus 回归"
+            echo ""
+            if [ -f build/opus-mingw/lib/libopus.a ]; then
+              echo "- opus 静态库：\`build/opus-mingw/lib/libopus.a\`"
+            else
+              echo "- ❌ 没有产出 libopus.a"
+            fi
+            echo "- 测试：\`tests/t54_xapu_opus/main.cpp\`，在 wine 下运行（纯 CPU，不需要 GPU）"
+            echo "- 本地同一条命令：\`./tools/verify_audio.sh\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    name: 汇总门槛
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [python-tools, docs-links, linux-cross, audio-opus, windows-build]
+    if: always()
+    steps:
+      - name: 任一 job 失败即失败
+        shell: bash
+        run: |
+          # 分支保护只需要挂这一个 check，不用逐个勾选四个 job。
+          fail=0
+          for r in \
+            "python-tools=${{ needs.python-tools.result }}" \
+            "docs-links=${{ needs.docs-links.result }}" \
+            "linux-cross=${{ needs.linux-cross.result }}" \
+            "audio-opus=${{ needs.audio-opus.result }}" \
+            "windows-build=${{ needs.windows-build.result }}"; do
+            echo "$r"
+            case "$r" in
+              *=success) ;;
+              *) fail=1 ;;
+            esac
+          done
+          if [ "$fail" = 1 ]; then
+            echo "::error::有 job 未通过，见上面逐项结果"
+            exit 1
+          fi
+          echo "全部通过"
+
   linux-cross:
     name: Linux 交叉编译（Arch 路径的构建环节）
     runs-on: ubuntu-latest
@@ -153,6 +227,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-mingw-w64-x86-64
 
+      - name: 缓存 GDK nupkg
+        uses: actions/cache@v4
+        with:
+          path: ../gdk/_pkg
+          key: gdk-nuget-2610.0.9661-linux
+
       - name: 从 NuGet 拉官方 GDK
         run: python tools/fetch_gdk.py --out ../gdk
 
@@ -166,5 +246,4 @@ jobs:
         run: |
           # 期望值不再写死在本文件里：基线单独成文件，导出增减在 diff 里可见。
           # 确属预期变更时：EXPORT_BASELINE_UPDATE=1 ./tools/check_exports.sh 并提交基线。
-          export PATH="/c/mingw64/bin:$PATH"
           OBJDUMP="${OBJDUMP:-x86_64-w64-mingw32-objdump}" ./tools/check_exports.sh
