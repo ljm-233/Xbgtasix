@@ -18,6 +18,39 @@ on:
   workflow_dispatch:
 
 jobs:
+  # 判断这次改动是否碰到"代码"。纯文档提交不必跑三个构建类 job：
+  # 它们加起来约 8 分钟，而文档改动一行代码都没动。
+  # 只用 git diff 判断，不引入第三方 action。
+  changes:
+    name: 改动分类
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        shell: bash
+        run: |
+          base='${{ github.event.before }}'
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            base=$(git rev-parse HEAD~1 2>/dev/null || echo "")
+          fi
+          if [ -n "$base" ]; then
+            files=$(git diff --name-only "$base" "$GITHUB_SHA" || true)
+          else
+            files=$(git show --name-only --pretty=format: "$GITHUB_SHA")
+          fi
+          echo "改动文件："; echo "$files"
+          code=false
+          if echo "$files" | grep -qE '^(src/|tests/|tools/|include/|\.github/)|^(build\.sh|CMakeLists\.txt)'; then
+            code=true
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "判定：code=$code"
+
   python-tools:
     name: Python 工具自检
     runs-on: ubuntu-latest
@@ -45,6 +78,8 @@ jobs:
       - run: python tools/check_docs.py
 
   windows-build:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     name: Windows 构建 + 测试
     runs-on: windows-latest
     timeout-minutes: 20
@@ -147,6 +182,8 @@ jobs:
           if-no-files-found: ignore
 
   audio-opus:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     name: 音频 Opus 回归
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -211,6 +248,9 @@ jobs:
             echo "$r"
             case "$r" in
               *=success) ;;
+              # 只有"被 changes 主动跳过"才允许，失败/取消仍然判红。
+              # 三个构建类 job 靠 if 跳过时 result 是 skipped，这里必须放行。
+              *=skipped) echo "  (跳过：本次未改代码)" ;;
               *) fail=1 ;;
             esac
           done
@@ -221,6 +261,8 @@ jobs:
           echo "全部通过"
 
   linux-cross:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     name: Linux 交叉编译（Arch 路径的构建环节）
     runs-on: ubuntu-latest
     timeout-minutes: 25
