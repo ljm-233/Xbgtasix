@@ -43,7 +43,7 @@ public:
         return S_OK;
     }
 
-    HRESULT wait(UINT type, UINT timeout_ms, UINT64* token) {
+    HRESULT wait(UINT type, UINT timeout_ms, UINT64* token, bool token_on_timeout = false) {
         if (type >= events_.size()) return E_INVALIDARG;
         if (!token) return E_POINTER;
         std::unique_lock lock(mutex_);
@@ -57,11 +57,14 @@ public:
             if (event.deadline <= now && event.deadline <= limit) {
                 const auto step = (now - event.deadline) / interval_ + 1;
                 event.deadline += interval_ * step;
-                *token = next_token_++;
-                if (next_token_ == 0) ++next_token_;
+                *token = issue_token();
                 return S_OK;
             }
-            if (now >= limit) return D3DERR_DEVICEREMOVED;
+            if (now >= limit) {
+                if (!token_on_timeout) return D3DERR_DEVICEREMOVED;
+                if (type == 0) *token = issue_token();
+                return S_FALSE;
+            }
             changed_.wait_until(lock, std::min(event.deadline, limit));
         }
         return E_INVALIDARG;
@@ -81,6 +84,12 @@ private:
         const auto first = epoch_ + interval_ + offset;
         if (now < first) return first;
         return first + interval_ * ((now - first) / interval_ + 1);
+    }
+
+    UINT64 issue_token() {
+        const UINT64 token = next_token_++;
+        if (next_token_ == 0) ++next_token_;
+        return token;
     }
 
     std::mutex mutex_;

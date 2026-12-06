@@ -67,9 +67,15 @@ int run() {
     D3D12_HEAP_PROPERTIES props{};
     props.Type = D3D12_HEAP_TYPE_DEFAULT;
     props.CreationNodeMask = props.VisibleNodeMask = 1;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+    ComPtr<ID3D12GraphicsCommandList7> list7;
+    const bool enhanced = SUCCEEDED(dev->CheckFeatureSupport(
+        D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) &&
+        options.EnhancedBarriersSupported && SUCCEEDED(list.As(&list7));
     ComPtr<ID3D12Resource> target;
     hr = dev->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &tex,
-        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target));
+        enhanced ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_RENDER_TARGET,
+        nullptr, IID_PPV_ARGS(&target));
     if (FAILED(hr)) return report("CreateCommittedResource(render target)", hr);
     const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1,
                                        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -103,19 +109,50 @@ int run() {
     if (!done) return report("CreateEvent", HRESULT_FROM_WIN32(GetLastError()));
 
     constexpr FLOAT black[]{0, 0, 0, 1}, magenta[]{1, 0, 1, 1};
-    list->ClearRenderTargetView(rtv, black, 0, nullptr);  // A dropped Xbox clear must fail.
     list->AddRef();
     ComPtr<ID3D12GraphicsCommandList> xbox;
     xbox.Attach(static_cast<ID3D12GraphicsCommandList*>(abi::wrap_command_list(list.Get())));
     if (!xbox) return report("wrap Xbox command list", E_OUTOFMEMORY);
+    if (enhanced) {
+        constexpr auto xbox_present = static_cast<D3D12_BARRIER_LAYOUT>(31);
+        const D3D12_TEXTURE_BARRIER enter{
+            D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            xbox_present, D3D12_BARRIER_LAYOUT_RENDER_TARGET, target.Get(),
+            {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0, 0, 0, 0},
+            D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        group.NumBarriers = 1;
+        group.pTextureBarriers = &enter;
+        reinterpret_cast<decltype(&abi::list_barrier7)>(slots[146])(
+            reinterpret_cast<abi::CommandListProxy*>(xbox.Get()), 1, &group);
+    }
+    list->ClearRenderTargetView(rtv, black, 0, nullptr);  // A dropped Xbox clear must fail.
     reinterpret_cast<decltype(&abi::list_clear_rtv)>(slots[52])(
         reinterpret_cast<abi::CommandListProxy*>(xbox.Get()), rtv, magenta, 0, nullptr);
 
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                          D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    list->ResourceBarrier(1, &barrier);
+    if (enhanced) {
+        const D3D12_TEXTURE_BARRIER copy{
+            D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, target.Get(),
+            {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0, 0, 0, 0},
+            D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        group.NumBarriers = 1;
+        group.pTextureBarriers = &copy;
+        list7->Barrier(1, &group);
+    } else {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &barrier);
+    }
     D3D12_TEXTURE_COPY_LOCATION src{};
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     src.pResource = target.Get();

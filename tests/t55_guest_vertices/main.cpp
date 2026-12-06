@@ -42,6 +42,43 @@ struct Vertex {
     float x, y;
     float color[4];
 };
+
+#if defined(XBGTASIX_SHADER_BRIDGE)
+HRESULT make_stream_pso(abi::DeviceProxy& device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& graphics,
+                        ID3D12PipelineState** out) {
+    using namespace abi;
+    struct Stream {
+        StreamSubobject<ID3D12RootSignature*> root;
+        StreamSubobject<D3D12_SHADER_BYTECODE> vs, ps;
+        StreamSubobject<D3D12_BLEND_DESC> blend;
+        StreamSubobject<D3D12_RASTERIZER_DESC> raster;
+        StreamSubobject<D3D12_DEPTH_STENCIL_DESC> depth;
+        StreamSubobject<D3D12_INPUT_LAYOUT_DESC> input;
+        StreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
+        StreamSubobject<D3D12_RT_FORMAT_ARRAY> formats;
+        StreamSubobject<DXGI_SAMPLE_DESC> sample;
+    } stream{
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, graphics.pRootSignature},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, graphics.VS},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, graphics.PS},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, graphics.BlendState},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, graphics.RasterizerState},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, graphics.DepthStencilState},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, graphics.InputLayout},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, graphics.PrimitiveTopologyType},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, {{graphics.RTVFormats[0]}, 1}},
+        {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, graphics.SampleDesc},
+    };
+    const auto create = reinterpret_cast<decltype(&create_pipeline_stream_x)>(device_slot<86>());
+    const GUID iid = __uuidof(ID3D12PipelineState);
+    const D3D12_PIPELINE_STATE_STREAM_DESC truncated{sizeof(stream) - 1, &stream};
+    void* rejected = reinterpret_cast<void*>(1);
+    if (create(&device, &truncated, &iid, &rejected) != E_INVALIDARG || rejected)
+        return E_UNEXPECTED;
+    const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(stream), &stream};
+    return create(&device, &desc, &iid, reinterpret_cast<void**>(out));
+}
+#endif
 }  // namespace
 
 static int run(bool root_srv) {
@@ -109,8 +146,13 @@ static int run(bool root_srv) {
     pso_desc.NumRenderTargets = pso_desc.SampleDesc.Count = 1;
     pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     ComPtr<ID3D12PipelineState> pso;
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    hr = make_stream_pso(device, pso_desc, &pso);
+    if (FAILED(hr) || !pso) return fail("Xbox slot 86 native pipeline stream", hr);
+#else
     hr = native->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso));
     if (FAILED(hr)) return fail("create graphics pipeline", hr);
+#endif
 
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12CommandAllocator> allocator;

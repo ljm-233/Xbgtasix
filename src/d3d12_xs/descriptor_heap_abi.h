@@ -3,15 +3,28 @@
 
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <vector>
 #include <new>
+
+#include "xbgtasix/trace.h"
+#include "abi/config.h"
 
 namespace xbgtasix::d3d12::detail {
 
 struct DescriptorHeapProxy;
+inline void forget_descriptor_heap(SIZE_T base);
+
+inline UINT guest_descriptor_increment(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    const UINT native = device->GetDescriptorHandleIncrementSize(type);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && cfg::get().view_stride64)
+        return std::max(native, 64u);
+    return native;
+}
 
 struct DescriptorHeapVtable {
     HRESULT (WINAPI* query_interface)(DescriptorHeapProxy*, REFIID, void**);
@@ -38,6 +51,8 @@ struct DescriptorHeapProxy {
     // virtual_base 非空时，GetCPUDescriptorHandleForHeapStart 返回它而不是 PC 的真实地址。
     // 尚未做句柄翻译：用这个句柄建视图时还需要把 offset 映射回 PC 堆（见 docs/rendering.md）。
     SIZE_T virtual_cpu_base = 0;
+    bool owned_cpu_memory = false;
+    bool shader_visible = false;
     mutable int logged_cpu_start = 0;   // 诊断：只记一次
 
     static bool supports(REFIID iid) {
@@ -69,6 +84,9 @@ struct DescriptorHeapProxy {
     static ULONG WINAPI release(DescriptorHeapProxy* self) {
         const ULONG refs = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (refs == 0) {
+            if (self->virtual_cpu_base) forget_descriptor_heap(self->virtual_cpu_base);
+            if (self->owned_cpu_memory)
+                VirtualFree(reinterpret_cast<void*>(self->virtual_cpu_base), 0, MEM_RELEASE);
             self->pc->Release();
             self->xbox_device->Release();
             delete self;
@@ -122,31 +140,22 @@ struct DescriptorHeapProxy {
     }
 
     static UINT64 WINAPI get_gpu_start(DescriptorHeapProxy* self) {
+        if (!self->shader_visible) return 0;
         if (self->virtual_cpu_base) return static_cast<UINT64>(self->virtual_cpu_base);
         return self->pc->GetGPUDescriptorHandleForHeapStart().ptr;
     }
 };
 
-// ---------------------------------------------------------------------------
-// 句柄翻译
-//
-// 主机语义下描述符 CPU 句柄就是标题预留 VA 里的地址，游戏会直接用它建视图。
-// PC 的描述符堆在驱动自己的内存里，两边地址不同。所以：
-//   返回给游戏的是 arena 地址（virtual_base），
-//   游戏拿它来建视图时，我们要换算成 PC 堆里的真实地址：
-//       真实 = pc_real_base + (virtual - virtual_base)
-// ---------------------------------------------------------------------------
-// 标题的描述符记账步长（实测：arena 802816 项 x 64 B，即 64 字节/条目）。
-inline constexpr UINT kHostDescriptorStride = 0x40;
-
+// Guest handles have a guest stride. D3D12 handles have the underlying driver's
+// stride and valid capacity. Keep both sizes when translating a descriptor index.
 struct DescriptorHandleMap {
-    SIZE_T virtual_base;      // 返回给游戏的 CPU 句柄基址（标题 arena 里）
+    SIZE_T virtual_base;
     SIZE_T virtual_size;
-    SIZE_T real_base;         // PC 堆的 CPU 基址
-    UINT64 virtual_gpu_base;  // 返回给游戏的 GPU 句柄（同样的 arena 地址）
-    UINT64 real_gpu_base;     // PC 堆的 GPU 基址
-    UINT increment;           // 该堆在驱动里的描述符步长（PC 上通常 32）
-    UINT host_increment;      // 标题按多少字节/条目记账（实测 64）
+    SIZE_T real_base;
+    UINT64 real_gpu_base;
+    UINT native_increment;
+    UINT guest_increment;
+    UINT native_count;
 };
 
 inline std::vector<DescriptorHandleMap>& handle_maps() {
@@ -154,34 +163,57 @@ inline std::vector<DescriptorHandleMap>& handle_maps() {
     return maps;
 }
 
+inline std::mutex& descriptor_maps_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline void forget_descriptor_heap(SIZE_T base) {
+    std::lock_guard lock(descriptor_maps_mutex());
+    std::erase_if(handle_maps(), [base](const auto& entry) { return entry.virtual_base == base; });
+}
+
+inline UINT64 descriptor_offset(const DescriptorHandleMap& map, UINT64 offset) {
+    const UINT64 index = offset / map.guest_increment;
+    const UINT64 within = offset % map.guest_increment;
+    if (index >= map.native_count || within >= map.native_increment) return UINT64_MAX;
+    return index * map.native_increment + within;
+}
+
 inline D3D12_CPU_DESCRIPTOR_HANDLE translate_cpu(D3D12_CPU_DESCRIPTOR_HANDLE h) {
     if (!h.ptr) return h;
-    // 曾经这里有一条"< 16 MB 就按描述符序号换算"的启发式。**已移除**：
-    // 实测那批 0、1 是从错误的参数位置读出来的（槽 15 被当成 UAV，真实 UAV 在槽 19），
-    // 并不是索引 ABI。句柄换算只应基于**确认过的 arena 地址范围**做偏移转换。
-    for (const auto& m : handle_maps()) {
-        if (h.ptr >= m.virtual_base && h.ptr < m.virtual_base + m.virtual_size) {
-            // 实验记录：改成"按索引换算（host 64B -> 驱动 32B）"后运行早退到 ~2600 行
-            // （退出码 1/3），回退成差值搬运能回到 1.27 万行。
-            // 结论：句柄寻址整体还没对齐，单改这一处只会更糟；等槽 15 的真实语义定下来再一起改。
-            D3D12_CPU_DESCRIPTOR_HANDLE out{};
-            out.ptr = m.real_base + (h.ptr - m.virtual_base);
-            return out;
+    std::lock_guard lock(descriptor_maps_mutex());
+    for (const auto& map : handle_maps()) {
+        if (h.ptr >= map.virtual_base && h.ptr - map.virtual_base < map.virtual_size) {
+            const auto offset = descriptor_offset(map, h.ptr - map.virtual_base);
+            return {offset == UINT64_MAX ? 0 : map.real_base + offset};
         }
     }
     return h;
 }
 
-// GPU 句柄同理：游戏会把 GPU 句柄算进根描述符表，PC 侧要换成真实堆的 GPU 地址。
 inline UINT64 translate_gpu(UINT64 h) {
     if (!h) return h;
-    for (const auto& m : handle_maps()) {
-        if (m.virtual_gpu_base == 0) continue;
-        if (h >= m.virtual_gpu_base && h < m.virtual_gpu_base + m.virtual_size) {
-            return m.real_gpu_base + (h - m.virtual_gpu_base);
+    std::lock_guard lock(descriptor_maps_mutex());
+    for (const auto& map : handle_maps()) {
+        if (!map.real_gpu_base) continue;
+        if (h >= map.virtual_base && h - map.virtual_base < map.virtual_size) {
+            const auto offset = descriptor_offset(map, h - map.virtual_base);
+            return offset == UINT64_MAX ? 0 : map.real_gpu_base + offset;
         }
     }
     return h;
+}
+
+inline D3D12_CPU_DESCRIPTOR_HANDLE guest_gpu_descriptor_cpu(UINT64 h) {
+    std::lock_guard lock(descriptor_maps_mutex());
+    for (const auto& map : handle_maps()) {
+        if (!map.real_gpu_base || h < map.virtual_base || h - map.virtual_base >= map.virtual_size)
+            continue;
+        const auto offset = descriptor_offset(map, h - map.virtual_base);
+        return {offset == UINT64_MAX ? 0 : map.real_base + offset};
+    }
+    return {};
 }
 
 inline constexpr DescriptorHeapVtable descriptor_heap_vtable{
@@ -228,47 +260,60 @@ inline HRESULT create_descriptor_heap_proxy(ID3D12Device* pc, IUnknown* xbox_dev
     if (!native) return E_FAIL;
 
     auto* heap = static_cast<ID3D12DescriptorHeap*>(native);
-    // 从 xmem 的描述符 arena 里切一块：游戏预留了 VA 并断言 CPU 句柄落在其中
+    const UINT increment = pc->GetDescriptorHandleIncrementSize(desc->Type);
+    const UINT guest_increment = guest_descriptor_increment(pc, desc->Type);
+    const SIZE_T guest_size = static_cast<SIZE_T>(desc->NumDescriptors) * guest_increment;
+    const bool visible = (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
+    bool owned_cpu_memory = false;
     SIZE_T virtual_base = 0;
-    {
+
+    if (visible && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         using ReserveFn = void* (__cdecl*)(size_t, size_t);
-        static ReserveFn reserve = [] {
-            HMODULE m = GetModuleHandleW(L"xmem.dll");
-            if (!m) return static_cast<ReserveFn>(nullptr);
-            return reinterpret_cast<ReserveFn>(GetProcAddress(m, "XMemReserveDescriptorArena"));
+        static const ReserveFn reserve = [] {
+            const auto xmem = GetModuleHandleW(L"xmem.dll");
+            return xmem ? reinterpret_cast<ReserveFn>(GetProcAddress(xmem, "XMemReserveDescriptorArena"))
+                        : nullptr;
         }();
-        xbgtasix::logf("[d3d12_xs] 堆创建诊断：requested=%u flags=0x%x type=%d reserve_fn=%s",
-                       desc->NumDescriptors, desc->Flags, static_cast<int>(desc->Type),
-                       reserve ? "有" : "无（xmem 未加载或缺导出）");
-        if (reserve && (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
-            desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            const UINT inc = pc->GetDescriptorHandleIncrementSize(desc->Type);
-            if (void* got = reserve(static_cast<size_t>(adjusted.NumDescriptors) * inc, 0x10000)) {
-                virtual_base = reinterpret_cast<SIZE_T>(got);
-                xbgtasix::logf("[d3d12_xs] 描述符堆 CPU 句柄使用标题 arena：%zu 项 x %u = %zu 字节 @ %p",
-                               adjusted.NumDescriptors, inc,
-                               static_cast<size_t>(adjusted.NumDescriptors) * inc,
-                               reinterpret_cast<void*>(virtual_base));
-            }
+        if (reserve) virtual_base = reinterpret_cast<SIZE_T>(reserve(guest_size, 0x10000));
+    }
+    if (!virtual_base && guest_increment != increment) {
+        virtual_base = reinterpret_cast<SIZE_T>(
+            VirtualAlloc(nullptr, guest_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!virtual_base) {
+            heap->Release();
+            return E_OUTOFMEMORY;
         }
+        owned_cpu_memory = true;
     }
     auto* proxy = new (std::nothrow) DescriptorHeapProxy{&descriptor_heap_vtable, heap, xbox_device};
-    if (proxy) proxy->virtual_cpu_base = virtual_base;
-    if (proxy && virtual_base) {
-        const UINT inc = pc->GetDescriptorHandleIncrementSize(desc->Type);
-        // 标题按 64 B/条目记账（arena 802816 项 x 64），驱动按 inc（实测 32）。
-        // 两边步长不同 ⇒ 句柄必须**按索引**换算，不能拿差值直接搬。
-        handle_maps().push_back(DescriptorHandleMap{
-            virtual_base, static_cast<SIZE_T>(adjusted.NumDescriptors) * kHostDescriptorStride,
-            heap->GetCPUDescriptorHandleForHeapStart().ptr,
-            static_cast<UINT64>(virtual_base),   // GPU 句柄也用同一 arena 值
-            heap->GetGPUDescriptorHandleForHeapStart().ptr, inc, kHostDescriptorStride});
-    }
     if (!proxy) {
+        if (owned_cpu_memory) VirtualFree(reinterpret_cast<void*>(virtual_base), 0, MEM_RELEASE);
         heap->Release();
         return E_OUTOFMEMORY;
     }
+    proxy->virtual_cpu_base = virtual_base;
+    proxy->owned_cpu_memory = owned_cpu_memory;
+    proxy->shader_visible = visible;
     xbox_device->AddRef();
+    if (virtual_base) {
+        try {
+            const auto native_cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+            const auto native_gpu = visible ? heap->GetGPUDescriptorHandleForHeapStart().ptr : 0;
+            {
+                std::lock_guard lock(descriptor_maps_mutex());
+                handle_maps().push_back({
+                    virtual_base, guest_size, native_cpu, native_gpu,
+                    increment, guest_increment, adjusted.NumDescriptors
+                });
+            }
+            xbgtasix::logf("[d3d12_xs] descriptor heap guest=%p stride=%u count=%u -> native GPU=0x%llx stride=%u count=%u",
+                reinterpret_cast<void*>(virtual_base), guest_increment, desc->NumDescriptors,
+                static_cast<unsigned long long>(native_gpu), increment, adjusted.NumDescriptors);
+        } catch (const std::bad_alloc&) {
+            DescriptorHeapProxy::release(proxy);
+            return E_OUTOFMEMORY;
+        }
+    }
     *out = proxy;
     return hr;
 }

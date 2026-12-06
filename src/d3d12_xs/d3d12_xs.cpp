@@ -34,6 +34,7 @@ void load_real() {
         xbgtasix::logf("[d3d12_xs] failed to load %s (err=%lu)", path, GetLastError());
     } else {
         xbgtasix::logf("[d3d12_xs] real d3d12 -> %s", path);
+        xbgtasix::d3d12::diag::configure_dred(g_d3d12);
     }
 }
 

@@ -64,6 +64,11 @@ class GuestBufferAliases {
     };
 
 public:
+    struct View {
+        Buffer resource;
+        UINT64 offset = 0;
+    };
+
     void add(ID3D12Resource* logical, const void* guest_base, UINT64 bytes) {
         if (!guest_base || !bytes) return;
         try {
@@ -81,7 +86,8 @@ public:
         }
     }
 
-    HRESULT translate_read(ID3D12Device* device, D3D12_GPU_VIRTUAL_ADDRESS& address, UINT64 bytes) {
+    HRESULT translate_read(ID3D12Device* device, D3D12_GPU_VIRTUAL_ADDRESS& address, UINT64 bytes,
+                           View* view = nullptr) {
         if (!address || !bytes) return S_FALSE;
         std::lock_guard lock(mutex_);
         for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
@@ -90,17 +96,42 @@ public:
             if (!region->span.contains(address, bytes)) return E_INVALIDARG;
             for (const auto& alias : region->aliases) {
                 if (!alias.span.contains(address, bytes)) continue;
-                address = alias.buffer->GetGPUVirtualAddress() + (address - alias.span.base);
+                const UINT64 offset = address - alias.span.base;
+                if (view) *view = {alias.buffer, offset};
+                address = alias.buffer->GetGPUVirtualAddress() + offset;
                 return S_OK;
             }
-            return import(device, *region, address, bytes);
+            return import(device, *region, address, bytes, view);
         }
         return S_FALSE;
     }
 
+    HRESULT translate_committed_read(ID3D12Device* device, D3D12_GPU_VIRTUAL_ADDRESS& address,
+                                     UINT64 bytes, View* view = nullptr) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!address || !bytes ||
+            !VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT || info.Type != MEM_PRIVATE ||
+            (info.Protect & PAGE_GUARD) || (info.Protect & 0xff) != PAGE_READWRITE) {
+            return S_FALSE;
+        }
+
+        std::lock_guard lock(mutex_);
+        for (const auto& alias : committed_.aliases) {
+            if (!alias.span.contains(address, bytes)) continue;
+            const UINT64 offset = address - alias.span.base;
+            if (view) *view = {alias.buffer, offset};
+            address = alias.buffer->GetGPUVirtualAddress() + offset;
+            return S_OK;
+        }
+        // These constant buffers have no logical resource that can own the alias.
+        // Keep the imported allocations alive with their device and its descriptors.
+        return import(device, committed_, address, bytes, view);
+    }
+
 private:
     static HRESULT import(ID3D12Device* device, Region& region,
-                          D3D12_GPU_VIRTUAL_ADDRESS& address, UINT64 bytes) {
+                          D3D12_GPU_VIRTUAL_ADDRESS& address, UINT64 bytes, View* view) {
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) ||
             info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
@@ -155,10 +186,13 @@ private:
         xbgtasix::logf("[d3d12_xs] Xbox buffer memory cpu=%p bytes=0x%llx -> gpu=0x%llx",
                        info.BaseAddress, static_cast<unsigned long long>(span.bytes),
                        static_cast<unsigned long long>(gpu_address));
-        address = gpu_address + (address - span.base);
+        const UINT64 offset = address - span.base;
+        if (view) *view = {region.aliases.back().buffer, offset};
+        address = gpu_address + offset;
         return S_OK;
     }
 
+    Region committed_{};
     std::mutex mutex_;
     std::vector<std::weak_ptr<Region>> regions_;
 };
