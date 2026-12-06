@@ -1,135 +1,147 @@
 # 贡献指南
 
-这个项目有两条线，改动前先确认你动的是哪一条：
+本仓库有两条贡献线，**先确认你改的是哪一条**，因为它们的门禁不同。
 
-| 线 | 目录 | 判断标准 |
+| 线 | 目录 | 改完必须通过 |
 |---|---|---|
-| 兼容层 | `src/`、`tests/`、`include/` | 改完必须能 `./build.sh` 并通过 `run_suite.sh` |
-| 数据面研究 | `tools/packaging/`、`docs/` | 改完必须能 `python tools/selftest_tools.py` 通过 |
+| 兼容层 | `src/`、`include/`、`tests/` | `./build.sh`（Windows）或交叉编译 + `tools/run_suite.sh` |
+| 工具与文档 | `tools/`、`docs/`、`README.md`、`relay/` | `tools/selftest_tools.py`、`tools/check_docs.py`、`tools/policy.py --check-repo` |
 
-提交前请跑：
-
-```bash
-./build.sh                 # 兼容层
-./tools/run_suite.sh       # 40 步测试
-python tools/selftest_tools.py   # Python 工具自检
-python tools/check_docs.py       # 文档链接
-```
+**绕过门禁的提交会被 CI 打回**，因为 `.github/workflows/ci.yml` 里六个 job 是硬门槛，见文末。
 
 ---
 
-## 加一个测试
+## 一、环境要求
 
-**命名**：`tests/t<N>_<名词>/`，编号接在现有最大号之后（当前到 `t40`）。
-`t7` 与 `t16` 是历史空号，不要再占（`t16` 这一步是 Python 的 `tools/check_real_dlls.py`）。
+| 平台 | 需要 | 说明 |
+|---|---|---|
+| Windows 10/11 x64 | MSYS2 / MinGW-w64、CMake、Vulkan SDK | 主开发路径，`./build.sh` |
+| Linux | `g++-mingw-w64-x86-64`、`wine`（Proton 或系统 wine）、可选 `bwrap` | 交叉编译 + 跑测试/基准 |
+| 两者都需要 | GDK 头（**不在仓库里**） | `python tools/fetch_gdk.py --out ../gdk` |
 
-**必须遵守的两条约定**：
+游戏包自备。本仓库**不含**游戏文件、exe、密钥或微软 GDK 头文件。
 
-1. **离屏 + 断言**。不要依赖窗口或桌面会话 —— 渲染到离屏 target 再回读像素，
-   这样在没有显示器的 CI 里也能跑。参考 `t1_triangle`（像素）、`t3_xmem`（字节级）。
+---
+
+## 二、构建
+
+```bash
+# Windows
+./build.sh
+
+# Linux 交叉编译（输出 8 个 PE DLL 到 build/linux）
+export PATH=/path/to/mingw/usr/bin:$PATH
+CXX=x86_64-w64-mingw32-g++ GDK_INC=../gdk/include_clean OUT=build/linux \
+  OPUS_DIR=$PWD/build/opus-mingw ./tools/build_linux_cross.sh
+
+# 只编某个模块（音频回归只需要 xapu，不拉 GDK）
+ONLY=xapu ./tools/build_linux_cross.sh
+
+# 音频链路：编 opus → xapu → t54 → wine 跑（CI 用的是同一条）
+./tools/verify_audio.sh
+```
+
+改 `tools/build_linux_cross.sh` 这类共享脚本时，**两条路径都要验**：`ONLY=xapu` 与全量。
+
+---
+
+## 三、跑游戏
+
+| 命令 | 写原包 | 用途 | 注意 |
+|---|---|---|---|
+| `./tools/run_game.sh --timeout 30` | **是** | 真机调试、基准 | 默认不限时；Ctrl-C 清进程组；每次启动归档 `logs/<时间戳>.log`+`.meta`；`--restore` 还原 |
+| `Xbgtasix.exe run -- <exe>` | 是 | 多一层备份与超时清理 | 另有 `check` / `verify` / `doctor` / `restore` / `firstrun` |
+| `./tools/run_isolated.sh --seconds 20` | **否** | 保护原包 | `bwrap` 只读挂载 + 跑前跑后 sha256；缺 `bwrap` 会直接报错，只有显式 `--no-bwrap` 才写包 |
+
+`--dry-run` 在任何写操作之前返回，**不会**修改原包。
+
+跑完把原包还原：`./tools/run_game.sh --restore`。
+
+---
+
+## 四、加一个测试
+
+**命名**：`tests/t<N>_<名词>/`，编号接在现有最大值之后（当前到 `t55`，另有 `bench_fixtures`、`log_color` 两个非编号目录）。历史空号 `t7`、`t16` 不要占。
+
+**三条必须遵守的约定**：
+
+1. **离屏 + 断言**。不依赖窗口或桌面会话：渲染到离屏 target 再回读像素，这样没有显示器的 CI 也能跑。参考 `tests/t1_triangle`（像素）、`tests/t3_xmem`（字节级）。
 2. **返回码语义**：`0` = PASS、`2` = SKIP（本机不支持该能力）、其它 = FAIL。
-   例如 `t5_mesh` / `t6_rt` 在缺能力时返回 `2`，CI 不会因此变红。
+3. **退出码 0 不等于 PASS**。`run_suite.sh` 要求输出里有断言证据（`PASS` / `N checks, 0 failures` / `failures=0`），否则判“假绿”并记 FAIL。
 
-**注册**：在 `build.sh` 里加一行编译、在 `tools/run_suite.sh` 里加一行 `run_one`。
+**已知失败**用 `run_known_fail <id> "<原因>" <exe>` 登记：照样运行、如实打印、单独计数、不进绿/红门槛。修好后改回 `run_one` 即回到硬门槛（`t45` 就是这么转正的）。当前登记三条：`t47`、`t44`、`t43`。
 
-**断言要"双向"**。只断言"画出了东西"会被"全屏同色"骗过；参考 `t6_rt`：
-中心必须是绿（命中）、角落必须是蓝（未命中）。
+**像素回归优先**。能用“读回的 RGBA 是否等于期望值”表达的，就不要只断言 `hr == S_OK`——`t52` 用 `(255,0,255,255)` 钉死了槽 52 的归属，`t55` 用 `(17,34,51,255)` 钉死了客体顶点通路。
 
 ---
 
-## 补一个 shim 导出
+## 五、提交前检查清单
 
 ```bash
-# 1) 把名字加进手写清单（整行匹配，注意别用子串判断，GetPath 是 GetPathSize 的子串）
-echo XSomeApi >> src/xgameruntime/exports.txt
-
-# 2) 重新生成桩（排除已手写的）
-EXCL=$(grep -v '^;' src/xgameruntime/exports.txt | grep . | paste -sd, -)
-python tools/gen_stubs.py ../gdk/lib/xgameruntime.lib --dll xgameruntime \
-    --out src/generated --exclude "$EXCL"
-
-# 3) 在 src/xgameruntime/xgameruntime.cpp 里实现（签名抄 GDK 头文件，别猜）
-
-# 4) 加测试，跑 run_suite.sh
+./tools/run_suite.sh                 # 兼容层全套
+python tools/selftest_tools.py       # 工具自检（合成样本，不需要游戏）
+python tools/check_docs.py           # 文档相对链接
+python tools/policy.py --check-repo  # 合规闸：全仓扫描
+PATH=<mingw>/usr/bin:$PATH ./tools/check_exports.sh   # 导出数对基线
+python tools/bench.py selftest        # 基准解析器（改 bench.py 时）
 ```
 
-**签名一律以 `../gdk/include_clean/` 里的头文件为准**。手写签名出错时编译器不会报，
-只会静默破坏 ABI —— `XTaskQueueCreate` 少一个参数、`XSystemGetDeviceType` 返回值类型写错，
-这两个坑都真实发生过。
-
-`src/generated/` 是生成物，**不要手改**，重跑脚本会覆盖。
+只改文档时，至少要跑 `check_docs.py` 与 `policy.py --check-repo`。
 
 ---
 
-## 证据等级标注
+## 六、提交规范
 
-结论性文档（`docs/*-evidence.md`、`*-findings.md`）里每条断言都要标来源：
-
-| 标记 | 含义 | 例子 |
-|---|---|---|
-| `[事实]` | 有公开原文支撑，附链接 | "Xbox 上 GDK 只支持 D3D12.x" |
-| `[观察]` | 从本地文件实测得到 | "包内 16 个 DLL 只有 3 个主机专有" |
-| `[推断]` | 由公开资料推导，无逐字定义 | "`attributes` 低 32 位是对齐请求" |
-| `[自定]` | 本项目选定，只由测试锁住 | "二次释放 → 忽略 + 记日志" |
-
-不确定就标 `[推断]`，别伪装成事实。**结论被推翻时要留下修正记录**（见
-[rpf9-findings.md](docs/rpf9-findings.md) 里的"结论修正记录"），这比藏起来有用。
+- **格式**：Conventional Commits，`<type>(<scope>): <描述>`；type 用 `feat` / `fix` / `docs` / `refactor` / `perf` / `test` / `build` / `ci` / `chore` / `revert` / `relay` / `diag`。
+- **正文写“为什么”**：说清动机、被修正的错误认知、取舍理由。不要写“改了 A、改了 B”的流水账。
+- **一次提交只做一件事**；文档与代码分开。
+- **只暂存自己的路径**：用 `git add <具体路径>`。工作区可能有其他人的在途改动，**不要** `git add -A`。
+- 提交前用 `git show --name-only HEAD` 核对实际入库文件与预期一致。
 
 ---
 
-## 文档约定
+## 七、什么不能进仓库
 
-- 每份文档开头给**一句话结论**，再展开论证
-- 给**可复跑的命令**，不要只写"我试过了"
-- 相对链接必须能打开 —— `tools/check_docs.py` 会在 CI 里检查
-- 数字要写清楚口径（"读前 64 MB 采样" vs "全量扫描"）
+合规闸是 `tools/policy.py`（在 `run_suite.sh` 里以 `--selftest` 与 `--check-repo` 运行）。它按三条规则拦：
 
----
+1. **扩展名 / 文件名白名单**：只收文本源码与文本配置；
+2. **单文件 ≤ 512 KiB**；
+3. **魔数优先于扩展名**：一个叫 `notes.txt` 的 PE 也会被抓。
 
-## 许可证
+明确不收：游戏文件与资产、游戏 exe、微软 GDK 头文件、密钥、任何二进制产物、实验日志（`build/` 已被 `.gitignore` 忽略）。
 
-本仓库是 **GPL-3.0-or-later**（见 [LICENSE](LICENSE)，SPDX：`GPL-3.0-or-later`）。
-提交的代码默认按同一许可分发；引用第三方代码时必须确认其许可兼容
-（GPL-3.0 的可以借鉴/移植，无许可或与 GPL 不兼容的不行）。
-`docs/` 里提到的其他项目许可是**那些项目自己的**（例如 `ui-references.md` 里的 MIT 项目），
-不是本仓库的许可——不要把本仓库写成 MIT。
+文档里引用日志要**摘抄关键行**，不要贴整份文件。
 
 ---
 
-## 提交信息
+## 八、文档写作约定
 
-`<type>(<scope>): <一句话>`，正文写"为什么"和实测数字。
-
-```
-feat(gpu): 显卡适配 —— 默认选卡修正 + 两块 GPU 交叉验证
-fix(t8): 修正 Z-up -> Y-up 的旋转方向（模型上下颠倒）
-docs: README 重写 —— 面向公开仓库的单一入口
-test: 全量重跑（干净构建 + 9 个测试）
-```
-
-类型：`feat` / `fix` / `docs` / `test` / `refactor` / `chore`。
+- 每篇文档按 **结论 / 证据 / 边界** 三分：结论可被推翻，证据必须留着。
+- 相对链接必须能通过 `tools/check_docs.py`（CI 的 `docs-links` job 会跑）。
+- 引用代码位置用 `路径:行号`；引用日志用 `文件:行号`。
+- 推断必须标注“推断”，不要把猜想写成实测。
 
 ---
 
-## 不要提交
+## 九、行为与评审
 
-| 东西 | 原因 |
+- 参与本项目即适用 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)（Contributor Covenant 2.1 裁剪版）。
+- 提交、推送、评审、归档的完整纪律见 [REVIEW.md](REVIEW.md)。
+- 改代码前先按 [AGENTS.md](AGENTS.md) 的路由表读对应文档——尤其是 `src/d3d12_xs/`，那里的槽位与句柄语义不能靠猜。
+
+---
+
+## 十、CI
+
+`.github/workflows/ci.yml` 六个 job，全绿才算过：
+
+| job | 内容 |
 |---|---|
-| 游戏文件（`*.rpf` / `*.ttpf` / `*.dvd` / exe） | 版权；仓库只含自写内容 |
-| 微软 GDK 头文件与 `.lib` | 微软自有许可，需各自本地解出 |
-| 任何密钥、解密工具、DRM 绕过 | 法律红线，且不解决真正问题 |
-| 构建产物（`build/`、`*.cso`、`*.dll`） | `.gitignore` 已排除，别 `-f` 强加 |
-| 手改 `src/generated/` | 会被生成脚本覆盖 |
+| `python-tools` | 工具自检 + `bench.py selftest` |
+| `docs-links` | 文档相对链接 |
+| `windows-build` | MinGW `STRICT=1` 全套测试 |
+| `linux-cross` | 交叉编 8 个 DLL + 导出数对基线 |
+| `audio-opus` | 编 opus → `ONLY=xapu` → 编 t54 → wine 跑 |
+| `gate` | `needs` 汇总五项，分支保护只挂这一个 check |
 
----
-
-## 环境
-
-| 依赖 | 说明 |
-|---|---|
-| MinGW-w64 | 默认 `D:/mingw64`，`CXX=` 可覆盖 |
-| Microsoft GDK | 头放 `../gdk/include_clean/`，库放 `../gdk/lib/` |
-| Vulkan SDK | 提供 `dxc.exe`，`DXC=` 可覆盖 |
-
-没有 GDK 时 `build.sh` 会跳过相关步骤，`run_suite.sh` 里依赖 GDK 的项会失败 ——
-这是环境问题，不是代码问题。CI 的 `windows-build` job 就是走的"缺 GDK → 跳过"分支。
+只改 `relay/` 的推送**不触发** CI（`paths-ignore`），所以信件提交不会占用 runner。

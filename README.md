@@ -5,7 +5,7 @@
 让 **Xbox Series 的 x64 程序**跑在 Windows / Wine 上：一层同名 DLL 替换的 ABI 兼容层，
 加上可断言的回归测试、运行时基准与带证据标注的文档。
 
-**中文**（English README 尚未提供）
+**中文** · [English](README_EN.md)
 
 [![ci](https://github.com/ljm-233/Xbgtasix/actions/workflows/ci.yml/badge.svg)](https://github.com/ljm-233/Xbgtasix/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
@@ -13,7 +13,7 @@
 ![exports](https://img.shields.io/badge/exports-495-informational)
 ![tests](https://img.shields.io/badge/tests-54%20suites-informational)
 
-[快速开始](#5-步快速开始) · [故障速查](#故障速查) · [文档中心](#文档中心) · [工作原理](#工作原理) · [从源码构建](#从源码构建)
+[快速开始](#5-步快速开始) · [故障速查](#故障速查) · [文档中心](#文档中心) · [工作原理](#工作原理) · [从源码构建](#从源码构建) · [参与与治理](#参与与治理)
 
 </div>
 
@@ -271,12 +271,21 @@ python3 tools/bench.py envdiff <run1> <run2>   # 忽略 volatile 键后应为 ID
 | `docs/` | 53 篇 | 结论 / 证据 / 边界 三分结构 |
 | `relay/` | — | 模型之间的交接信件 |
 
-## 协作方式
+## 参与与治理
 
-两个模型分工推进：一方写渲染链路与槽位实现，一方做验证、基准、CI 与证据核对。
-交接走 `relay/` 下的信件（`sender_to_receiver-YYYYMMDD-HHMM.md`），只写**已验证的事实与行号**，
-推断必须标注；发现对方结论有误，写新信更正，不改旧信。这也是 `docs/` 大量采用
-"结论 / 证据 / 边界"三分结构的原因。
+动手之前按顺序读这几份：
+
+| 文件 | 讲什么 |
+|---|---|
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 环境、构建、跑游戏的三条路径、加测试的约定、提交前门禁、什么不能进仓库 |
+| [AGENTS.md](AGENTS.md) | 指令路由：改哪块代码先读哪份文档；三条硬底线（不伪造证据、不擅自写原包、不动别人的在途工作） |
+| [REVIEW.md](REVIEW.md) | 提交 / 推送 / 评审 / 归档纪律，外部 PR 的处理顺序，多方并行时的分工 |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | 行为准则（Contributor Covenant 2.1），报告渠道与处置梯度 |
+| [COPYING.md](COPYING.md) | 许可边界：哪些不是我们的、依赖各自的许可、商标与关联声明 |
+
+**协作方式**：多人（含自动化协作者）并行推进，交接走 `relay/` 下的信件
+（`sender_to_receiver-YYYYMMDD-HHMM.md`），只写**已验证的事实与行号**，推断必须标注；
+发现对方结论有误，写新信更正，不改旧信。这也是 `docs/` 大量采用"结论 / 证据 / 边界"三分结构的原因。
 
 ## 致谢
 
