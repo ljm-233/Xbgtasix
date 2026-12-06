@@ -90,19 +90,9 @@ say "shim：$DLL_DIR"
 
 # ---- 不隔离模式：直接对着原包跑 --------------------------------------------
 if [ "$NO_BWRAP" = 1 ]; then
-  say "警告：未隔离，8 个 DLL 会被临时写进原包（本次备份：$RUN/originals）"
-  mkdir -p "$RUN/originals" || die "无法创建备份目录"
+  package_lock="$PKG/.xbgtasix-direct-lock"
+  owns_package_lock=0
   declare -A had_original=()
-  # 先备齐本次原件，再写任何 shim；不要消费或覆盖以前留下的 .orig。
-  for s in "${SHIMS[@]}"; do
-    [ ! -d "$PKG/$s" ] || die "shim 落点不能是目录或目录链接：$PKG/$s"
-    if [ -e "$PKG/$s" ] || [ -L "$PKG/$s" ]; then
-      had_original[$s]=1
-      cp -aT -- "$PKG/$s" "$RUN/originals/$s" || die "备份失败：$s"
-    else
-      had_original[$s]=0
-    fi
-  done
   changed=()
   direct_child=
   restore_direct() {
@@ -125,8 +115,11 @@ if [ "$NO_BWRAP" = 1 ]; then
         rm -f -- "$PKG/$s" || restore_failed=1
       fi
     done
+    if [ "$restore_failed" = 0 ] && [ "$owns_package_lock" = 1 ]; then
+      rmdir -- "$package_lock" || restore_failed=1
+    fi
     if [ "$restore_failed" = 1 ]; then
-      say "还原失败，保留本次原件：$RUN/originals"
+      say "还原失败，保留本次原件和包锁：$RUN/originals，$package_lock"
       rc=1
     elif [ "$KEEP" != 1 ]; then
       rm -rf -- "$RUN"
@@ -134,9 +127,30 @@ if [ "$NO_BWRAP" = 1 ]; then
     exit "$rc"
   }
   trap restore_direct EXIT
+  # 等到包锁的归属确定后再响应中断，保证还原回调能清理自己取得的锁。
+  lock_signal=0
+  trap 'lock_signal=130' INT
+  trap 'lock_signal=143' TERM
+  trap 'lock_signal=129' HUP
+  mkdir -- "$package_lock" || die "无法锁定原包：$package_lock（可能正在临时部署或需要还原）"
+  owns_package_lock=1
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  [ "$lock_signal" = 0 ] || exit "$lock_signal"
+
+  say "警告：未隔离，8 个 DLL 会被临时写进原包（本次备份：$RUN/originals）"
+  mkdir -p "$RUN/originals" || die "无法创建备份目录"
+  # 持有包锁时先备齐本次原件，再写任何 shim，已有 .orig 仍留在原处。
+  for s in "${SHIMS[@]}"; do
+    [ ! -d "$PKG/$s" ] || die "shim 落点不能是目录或目录链接：$PKG/$s"
+    if [ -e "$PKG/$s" ] || [ -L "$PKG/$s" ]; then
+      had_original[$s]=1
+      cp -aT -- "$PKG/$s" "$RUN/originals/$s" || die "备份失败：$s"
+    else
+      had_original[$s]=0
+    fi
+  done
   for s in "${SHIMS[@]}"; do
     changed+=("$s")             # 即使复制只写了一部分，也必须还原这一项
     cp -T --remove-destination -- "$DLL_DIR/$s" "$PKG/$s" || die "拷贝失败：$s"

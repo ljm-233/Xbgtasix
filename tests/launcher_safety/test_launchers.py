@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -47,6 +48,13 @@ class LauncherSafety(unittest.TestCase):
         runner = self.proton / "bin" / "wine"
         runner.write_text(r'''#!/usr/bin/env bash
 printf 'wine\n' >> "$CONTROL/runner"
+if [ "${HOLD_TEST_RUNNER:-}" = 1 ]; then
+    touch "$CONTROL/ready"
+    for _ in {1..1000}; do
+        [ ! -e "$CONTROL/release" ] || break
+        builtin command sleep 0.01
+    done
+fi
 if [ -n "${REMOVE_TEST_BACKUP:-}" ]; then
     for backup in "$TMPDIR"/xbgtasix-run.*/originals/"$REMOVE_TEST_BACKUP"; do
         builtin command rm -f -- "$backup"
@@ -156,6 +164,31 @@ cp() {
         result = self.run_launcher("run_isolated.sh", "--no-bwrap", FAKE_WINE_RC="41")
         self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
         self.assertEqual(self.package_contents(), before)
+
+    def test_concurrent_direct_run_cannot_modify_active_package(self):
+        before = self.package_contents()
+        control = self.base / "control"
+        with subprocess.Popen(
+            [self.bash, "--noprofile", "--norc", shell_path(ROOT / "tools/run_isolated.sh"), "--no-bwrap"],
+            cwd=self.base, env={**self.env, "HOLD_TEST_RUNNER": "1"},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+        ) as first:
+            try:
+                deadline = time.monotonic() + 5
+                while not (control / "ready").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((control / "ready").exists(), "first run did not deploy")
+                during = self.package_contents()
+                second = self.run_launcher("run_isolated.sh", "--no-bwrap")
+                self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+                self.assertEqual(self.package_contents(), during)
+                self.assertEqual((control / "runner").read_text().splitlines(), ["wine"])
+            finally:
+                (control / "release").touch()
+                output, _ = first.communicate(timeout=15)
+            self.assertEqual(first.returncode, 0, output)
+        self.assertEqual(self.package_contents(), before)
+        self.assertFalse((self.pkg / ".xbgtasix-direct-lock").exists())
 
     def test_direct_relative_directories_restore_files(self):
         before = self.package_contents()
