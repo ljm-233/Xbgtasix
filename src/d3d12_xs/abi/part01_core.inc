@@ -69,11 +69,13 @@ struct DeviceProxy {
     IUnknown* pc;
     int version;
     std::atomic<ULONG> refs{1};
+    // The Xbox headers read m_OutOfLineFlags directly before descriptor operations.
+    const UINT8 out_of_line_flags = 0;
     FrameEvents frame_events{};
     GuestBufferAliases guest_buffers{};
 };
 static_assert(sizeof(void*) == 8 && offsetof(DeviceProxy, vtable) == 0 &&
-              offsetof(DeviceProxy, pc) == 8);
+              offsetof(DeviceProxy, pc) == 8 && offsetof(DeviceProxy, out_of_line_flags) == 0x18);
 
 inline ULONG WINAPI add_ref(DeviceProxy* self) {
     return self->refs.fetch_add(1, std::memory_order_relaxed) + 1;
