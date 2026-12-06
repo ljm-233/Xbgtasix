@@ -52,6 +52,8 @@ MAX_ENCODED_RUN = 512           # 连续 hex/base64 候选字符上限
 ALLOWED_EXTENSIONS = frozenset({
     # C / C++ 源码与头（src/、tests/、include/；.inc 是本仓库的文本包含件）
     "c", "h", "hpp", "cpp", "inc",
+    # 可选着色器翻译桥的 Rust 文本源码
+    "rs",
     # 着色器：HLSL 是文本；DXBC/DXIL 是二进制，由魔数拦
     "hlsl",
     # 构建描述（CMakeLists.txt 走 txt）
@@ -201,6 +203,7 @@ _HEX_512 = b"0123456789abcdef" * 32           # 正好 512 字符
 SELF_TESTS = [
     # ---- 接受 ----
     ("接受：常规源码", "src/x.cpp", b"int main() { return 0; }\n", True, None),
+    ("接受：Rust 桥源码", "src/d3d12_xs/shader_bridge.rs", b"pub fn bridge() {}\n", True, None),
     ("接受：大写扩展名", "SRC/X.CPP", b"// ok\n", True, None),
     ("接受：反斜杠路径", "src\\x.cpp", b"// ok\n", True, None),
     ("接受：sh / py / ps1", "tools/a.py", b"print(1)\n", True, None),
@@ -231,6 +234,7 @@ SELF_TESTS = [
     ("拒绝：notes.txt 但内容是 PE", "notes.txt", b"MZ\x90\x00" + b"\x00" * 64, False, "[magic]"),
     ("拒绝：README.md 但内容是 DXBC", "README.md", b"DXBC" + b"\x01\x00\x00\x00", False, "[magic]"),
     ("拒绝：x.cpp 但内容是 zip", "src/x.cpp", b"PK\x03\x04\x14\x00\x00\x00", False, "[magic]"),
+    ("拒绝：.rs 但内容是库归档", "src/shader_bridge.rs", b"!<arch>\n", False, "[magic]"),
     ("拒绝：.md 但内容是 DDS 纹理头", "docs/a.md", b"DDS " + b"\x7c\x00\x00\x00", False, "[magic]"),
     ("拒绝：.txt 但内容是 MSI/OLE", "a.txt", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", False, "[magic]"),
     ("拒绝：.txt 但内容是 LLVM bitcode", "b.txt", b"BC\xc0\xde\x35\x14\x00\x00", False, "[magic]"),

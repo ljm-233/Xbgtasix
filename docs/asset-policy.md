@@ -24,6 +24,7 @@
 | 类别 | 条目 |
 |---|---|
 | C/C++ 源码与头 | `c` `h` `hpp` `cpp` `inc` |
+| Rust 着色器翻译桥源码 | `rs` |
 | 着色器（文本） | `hlsl` |
 | 构建描述 | `cmake` `def`（`CMakeLists.txt` 走 `txt`） |
 | 工具链脚本 | `py` `sh` `ps1` |

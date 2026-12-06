@@ -29,7 +29,12 @@
 #include "descriptor_heap_abi.h"
 #include "root_sig.h"   // 消费端根签名剥离（blob 里的主机位）
 #include "fence_abi.h"
+#include "allocator_abi.h"
 #include "guest_buffer_aliases.h"
+#include "diag/device_removed.h"
+#include "diag/constant_snapshot.h"
+#include "pipeline_stream.h"
+#include "placed_views.h"
 #include "frame_events.h"
 #include "present_x.h"
 #include "abi/config.h"   // P3：开关集中定义（必须在命名空间外）

@@ -52,6 +52,13 @@ inline int check_frame_events(ID3D12Device* device, ID3D12Device* other) {
         wait(device, 2, 0, nullptr, 0, &token) != E_INVALIDARG || token != first + 1) {
         return fail("disabling the interval must clear registered events");
     }
+    if (FAILED(set_interval(device, nullptr, 33333, 3, 0)) ||
+        FAILED(schedule(device, 0, 5000000, nullptr, 0)) ||
+        wait(device, 0, 0, nullptr, 2, &token) != S_FALSE || token != first + 2 ||
+        wait(device, 0, 0, nullptr, 2, &token) != S_FALSE || token != first + 3) {
+        return fail("origin polls with PROCESS_TOKEN_ON_TIMEOUT must issue consecutive frame tokens");
+    }
+    set_interval(device, nullptr, 0, 3, 0);
     std::puts("[t41] slots 78-80: independent event schedules, timeout and frame tokens");
     return 0;
 }

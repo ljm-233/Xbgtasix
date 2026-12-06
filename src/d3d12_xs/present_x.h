@@ -10,6 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "diag/device_removed.h"
+#include "diag/rgba_readback.h"
+
 namespace xbgtasix::d3d12::detail {
 
 // Public Microsoft samples supply a token, resource count and resource array.
@@ -214,6 +217,7 @@ public:
         hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.get(),
             nullptr, IID_PPV_ARGS(list_.out()));
         if (FAILED(hr)) return hr;
+        diag::label_gpu_object(list_.get(), L"present copy list");
         hr = list_->Close();
         if (FAILED(hr)) return hr;
         hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence_.out()));
@@ -306,8 +310,24 @@ public:
         };
         list_->ResourceBarrier(2, barriers);
         list_->CopyResource(buffer.get(), source);
+        diag::RgbaReadback pixels;
+        bool sampled_back_buffer = false;
+        if (diag::readback_enabled() &&
+            (consecutive_presents_ < 3 || consecutive_presents_ % 120 == 119)) {
+            PresentCom<ID3D12Device> device;
+            if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(device.out()))) &&
+                pixels.initialize(device.get(), desc, 2)) {
+                pixels.record(list_.get(), source, 0);
+                const auto to_read = transition(buffer.get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list_->ResourceBarrier(1, &to_read);
+                pixels.record(list_.get(), buffer.get(), 1);
+                sampled_back_buffer = true;
+            }
+        }
         for (auto& barrier : barriers)
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        if (sampled_back_buffer) barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
         list_->ResourceBarrier(2, barriers);
         hr = list_->Close();
         if (FAILED(hr)) return hr;
@@ -326,6 +346,7 @@ public:
             copy_error_ = hr;
             return hr;
         }
+        if (sampled_back_buffer) pixels.report("present", consecutive_presents_ + 1);
         hr = chain_->Present(sync_interval, 0);
         if (hr == S_OK) {
             ++consecutive_presents_;
