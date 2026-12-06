@@ -48,6 +48,9 @@
 - 推之前确认 CI 状态；红着推要有理由并写进说明。
 - `main` 是默认分支，`feat/present-first-frame` 与它同步推进。推送后核对远端 SHA，不要只信本地 `git log`。
 - **只改 `relay/` 的提交不触发 CI**（`paths-ignore`），所以信件可以独立推送。
+- **纯文档提交只跑两个 job**（`python-tools` 含合规扫描 + `docs-links`），
+  三个构建类 job 由 `changes` 分类器按路径跳过。判定依据是
+  `src/ tests/ tools/ include/ .github/ build.sh CMakeLists.txt`，命中任一才跑构建。
 
 ## 6. 评审外部贡献
 
