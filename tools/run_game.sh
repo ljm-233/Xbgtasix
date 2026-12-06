@@ -41,16 +41,28 @@ while [ $# -gt 0 ]; do
 done
 
 restore() {
-  local n=0
+  local n=0 failed=0 f dst bak
+  [ -d "$PKG" ] || { echo "找不到包目录：$PKG" >&2; return 2; }
   for f in "${SHIMS[@]}"; do
-    if [ -f "$PKG/$f.dll.orig" ]; then
-      mv -f "$PKG/$f.dll.orig" "$PKG/$f.dll" && n=$((n+1))
+    dst="$PKG/$f.dll"
+    bak="$dst.orig"
+    if [ -e "$bak" ] || [ -L "$bak" ]; then
+      if [ -L "$bak" ] || [ ! -f "$bak" ] || [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+        echo "还原路径不是普通文件：$f.dll" >&2
+        failed=1
+      elif mv -fT -- "$bak" "$dst"; then
+        n=$((n+1))
+      else
+        echo "还原失败（保留备份）：$f.dll" >&2
+        failed=1
+      fi
     fi
   done
   echo "已还原 $n 个原件"
+  return "$failed"
 }
 
-[ "$MODE" = restore ] && { restore; exit 0; }
+[ "$MODE" = restore ] && { restore; exit "$?"; }
 
 # ---- 前置检查 -------------------------------------------------------------
 [ -d "$PKG" ] || { echo "找不到包目录：$PKG"; exit 2; }
@@ -68,11 +80,32 @@ fi
 # 清理只针对下方创建的进程组。按名字杀 wineserver 或删除用户级 shader cache
 # 会影响别的 Wine 应用；冷缓存基准由 tools/bench.py 单独管理。
 
-# ---- 放 DLL：先留一份 .orig，之后 --restore 换回去 ---------------------------
+# ---- 放 DLL：先备齐原件，再覆盖；备份失败必须停止 ----------------------------
 if [ "$DO_COPY" = 1 ]; then
   for f in "${SHIMS[@]}"; do
-    [ -f "$PKG/$f.dll" ] && [ ! -f "$PKG/$f.dll.orig" ] && cp -f "$PKG/$f.dll" "$PKG/$f.dll.orig"
-    cp -f "$DLL_DIR/$f.dll" "$PKG/$f.dll" || { echo "拷贝失败：$f.dll"; exit 2; }
+    dst="$PKG/$f.dll"
+    bak="$dst.orig"
+    for path in "$dst" "$bak"; do
+      if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+        echo "部署路径不是普通文件：$path" >&2; exit 2
+      fi
+    done
+  done
+  for f in "${SHIMS[@]}"; do
+    dst="$PKG/$f.dll"
+    bak="$dst.orig"
+    if [ -f "$dst" ] && [ ! -f "$bak" ]; then
+      tmp=$(mktemp -- "$bak.tmp.XXXXXXXX") || { echo "无法创建备份临时文件：$bak" >&2; exit 2; }
+      # 先复制到同目录的临时文件，只有成功后才发布 .orig。
+      # -n 禁止覆盖已存在的备份；部分 coreutils 版本跳过时也返回 0。
+      if ! cp -p -- "$dst" "$tmp" || ! mv -nT -- "$tmp" "$bak" || [ -e "$tmp" ]; then
+        rm -f -- "$tmp"
+        echo "备份失败，未覆盖任何 DLL：$f.dll" >&2; exit 2
+      fi
+    fi
+  done
+  for f in "${SHIMS[@]}"; do
+    cp -fT -- "$DLL_DIR/$f.dll" "$PKG/$f.dll" || { echo "拷贝失败：$f.dll"; exit 2; }
   done
   echo "已放置 ${#SHIMS[@]} 个 DLL ← $DLL_DIR"
 fi

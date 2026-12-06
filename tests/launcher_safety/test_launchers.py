@@ -100,6 +100,13 @@ command() {
 }
 bwrap() { printf '%s\n' "$@" > "$CONTROL/bwrap.args"; }
 cp() {
+    if [ -n "${FAIL_GAME_BACKUP:-}" ]; then
+        case "${@: -1}" in
+            "$PKG/$FAIL_GAME_BACKUP.orig"|"$PKG/$FAIL_GAME_BACKUP.orig.tmp."*)
+                printf 'partial backup\n' > "${@: -1}"
+                return 1 ;;
+        esac
+    fi
     if [ -n "${FAIL_COPY:-}" ] && [ "${@: -1}" = "$PKG/$FAIL_COPY" ]; then
         local arg
         for arg in "$@"; do
@@ -110,6 +117,12 @@ cp() {
         done
     fi
     builtin command cp "$@"
+}
+mv() {
+    if [ -n "${FAIL_GAME_RESTORE:-}" ] && [ "${@: -1}" = "$PKG/$FAIL_GAME_RESTORE" ]; then
+        return 1
+    fi
+    builtin command mv "$@"
 }
 ''', encoding="utf-8", newline="\n")
         self.env = dict(os.environ)
@@ -259,6 +272,44 @@ cp() {
     def test_game_launcher_preserves_failure_exit_code(self):
         result = self.run_launcher("run_game.sh", "--no-copy", FAKE_WINE_RC="41")
         self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
+
+    def test_game_launcher_backup_failure_never_overwrites_originals(self):
+        originals = {name: (self.pkg / name).read_bytes() for name in SHIMS}
+        result = self.run_launcher("run_game.sh", FAIL_GAME_BACKUP="chad.dll")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        for name, data in originals.items():
+            self.assertEqual((self.pkg / name).read_bytes(), data, name)
+        self.assertFalse((self.pkg / "chad.dll.orig").exists())
+        self.assertFalse(list(self.pkg.glob("*.orig.tmp.*")))
+        self.assertFalse((self.base / "control" / "runner").exists())
+
+    def test_game_launcher_rejects_backup_directory_before_deployment(self):
+        (self.pkg / "chad.dll.orig").mkdir()
+        before = self.package_contents()
+        result = self.run_launcher("run_game.sh")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.package_contents(), before)
+        self.assertTrue((self.pkg / "chad.dll.orig").is_dir())
+        self.assertFalse((self.base / "control" / "runner").exists())
+
+    def test_game_launcher_restore_failure_preserves_backup(self):
+        backup = self.pkg / "chad.dll.orig"
+        backup.write_text("saved original")
+        before = self.package_contents()
+        result = self.run_launcher("run_game.sh", "--restore", FAIL_GAME_RESTORE="chad.dll")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.package_contents(), before)
+
+    def test_game_launcher_preserves_existing_backup_and_restores_it(self):
+        backup = self.pkg / "chad.dll.orig"
+        backup.write_text("older original")
+        result = self.run_launcher("run_game.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(backup.read_text(), "older original")
+        result = self.run_launcher("run_game.sh", "--restore")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.pkg / "chad.dll").read_text(), "older original")
+        self.assertFalse(backup.exists())
 
     def test_game_launcher_does_not_scan_or_stop_other_wine_sessions(self):
         result = self.run_launcher("run_game.sh", "--no-copy")
