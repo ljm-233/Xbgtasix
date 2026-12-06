@@ -214,6 +214,8 @@ run_one t52 t52_xs_rtv.exe
 run_one t53 t53_acp_control.exe
 run_one t54 t54_xapu_opus.exe
 run_one t55 t55_guest_vertices.exe
+# t56 只问 VirtualQuery（宿主 D3D12 堆导入的前置条件），不需要适配器
+run_one t56 t56_heap_import.exe
 # t44 是 GPU 差分测试：需要一块能跑 compute 的 D3D12 适配器。
 #   - CI 的 windows-latest 没有 GPU，只能拿到 WARP/Basic Render，实测在
 #     D3D12XboxCreateDevice 之后直接崩（rc=139，无断言输出）；

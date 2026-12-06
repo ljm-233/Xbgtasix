@@ -841,6 +841,65 @@ inline HRESULT WINAPI create_uav_x(DeviceProxy* self, ID3D12Resource* resource,
 //   1) `OpenExistingHeapFromAddress(基址)` → 在它上面 CreatePlacedResource(offset=0)：
 //      资源与游戏那片内存**真正共享**，语义最接近主机
 //   2) 退化为 committed buffer（只验证对象 ABI，数据不共享，会记一条警告）
+//
+// 1) 有宿主前置条件：宿主 D3D12 只接受"单一、整段已提交、私有的分配基址"，
+// 而我们的 xmem 会自己把分配切成多个区间（只保留不提交 + 按页懒提交）。判定和
+// 合并提交都在 xmem 里（XMemHeapImportCheck / XMemHeapUnifyCommit），理由与
+// 判定码见 src/xmem/xmem.cpp 的"宿主 D3D12 堆导入判定"一节。
+namespace {
+
+// 判定码（与 src/xmem/xmem.cpp 的 kHeap* 常量逐值对齐）。
+constexpr int kHeapOk = 0;
+constexpr int kHeapSplitRegions = 5;
+
+inline size_t heap_unify_limit() {
+    static const size_t limit = [] {
+        char b[24] = {0};
+        long long mb = GetEnvironmentVariableA("XBGTASIX_HEAP_UNIFY_MB", b, sizeof(b))
+                           ? std::strtoll(b, nullptr, 10)
+                           : 512;
+        if (mb < 0) mb = 0;
+        if (mb > 8192) mb = 8192;
+        return static_cast<size_t>(mb) * 1024 * 1024;
+    }();
+    return limit;
+}
+
+// 能否把这段标题内存交给宿主当"已存在的堆"打开。true = 可以试。
+// 不能试时把判定码和量到的数字打进日志：37/37 退化到底是哪一条不满足，看这条。
+inline bool heap_import_ready(void* address) {
+    using Check = int32_t(__cdecl*)(const void*, uint64_t*);
+    using Unify = int32_t(__cdecl*)(void*, size_t);
+    const auto xmem = GetModuleHandleW(L"xmem.dll");
+    const auto check = xmem ? reinterpret_cast<Check>(GetProcAddress(xmem, "XMemHeapImportCheck"))
+                            : nullptr;
+    if (!check) return true;   // 老 xmem 没有判定器：保持原行为（盲试）
+
+    uint64_t info[8] = {};
+    int32_t verdict = check(address, info);
+    const size_t limit = heap_unify_limit();
+    if (verdict == kHeapSplitRegions && limit) {
+        const auto unify = reinterpret_cast<Unify>(GetProcAddress(xmem, "XMemHeapUnifyCommit"));
+        if (unify && info[1] <= limit && unify(address, limit)) verdict = check(address, info);
+    }
+    if (verdict == kHeapOk) return true;
+
+    static std::atomic<unsigned> skipped{0};
+    if (skipped.fetch_add(1, std::memory_order_relaxed) < 12) {
+        xbgtasix::logf("[d3d12_xs] 槽133 宿主堆导入判定=%d addr=%p alloc=%p 区间=%llu 大小=%.2f MB "
+                       "state=0x%llx type=0x%llx → 跳过 OpenExistingHeapFromAddress",
+                       static_cast<int>(verdict), address,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(info[0])),
+                       static_cast<unsigned long long>(info[2]),
+                       static_cast<double>(info[1]) / 1048576.0,
+                       static_cast<unsigned long long>(info[3]),
+                       static_cast<unsigned long long>(info[5]));
+    }
+    return false;
+}
+
+}  // namespace
+
 inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* base_addr,
                                                      const D3D12_RESOURCE_DESC* desc, UINT a4,
                                                      UINT a5, REFIID riid, void** out) {
@@ -905,6 +964,13 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
         }
     }
     ID3D12Device3* dev3 = nullptr;
+    // 宿主前置条件不成立就不要盲试：那 37 次 E_INVALIDARG 都在这里，且每试一次
+    // 都要白白打开/关闭一个设备接口。判定器把原因打出来（见 heap_import_ready）。
+    bool import_blocked = false;
+    if (allocation_base && !heap_import_ready(allocation_base)) {
+        allocation_base = nullptr;
+        import_blocked = true;
+    }
     if (allocation_base && SUCCEEDED(pc->QueryInterface(IID_PPV_ARGS(&dev3))) && dev3) {
         ID3D12Heap* heap = nullptr;
         const HRESULT hr_heap = dev3->OpenExistingHeapFromAddress(allocation_base, IID_PPV_ARGS(&heap));
@@ -981,8 +1047,9 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
     });
     if (SUCCEEDED(hr)) register_resource();
     xbgtasix::logf("[d3d12_xs] 槽133 -> committed 降级 hr=0x%08lx out=%p"
-                   "（**数据不与标题内存共享**，仅验证对象 ABI）",
-                   static_cast<unsigned long>(hr), out ? *out : nullptr);
+                   "（**数据不与标题内存共享**，仅验证对象 ABI；宿主堆导入%s）",
+                   static_cast<unsigned long>(hr), out ? *out : nullptr,
+                   import_blocked ? "前置条件不成立，未尝试" : "尝试失败");
     return hr;
 }
 

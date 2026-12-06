@@ -2,7 +2,7 @@
 # CI 用它替代 ci.yml 里写死的数字：导出增减必须显式改这个文件（diff 里看得见）。
 # 更新方式：EXPORT_BASELINE_UPDATE=1 ./tools/check_exports.sh
 xgameruntime.dll	465
-xmem.dll	16
+xmem.dll	18
 d3d12_xs.dll	20
 AcpHal.dll	9
 xapu.dll	5

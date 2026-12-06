@@ -580,6 +580,12 @@ echo "== t53_acp_control.exe"
 "$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t53_acp_control/main.cpp \
     -L"$OUT" -lAcpHal -o "$OUT/t53_acp_control.exe"
 
+# 槽 133 的宿主前置条件（宿主 D3D12 堆导入判定）：纯 CPU/VirtualQuery，
+# 不需要 GPU、不需要游戏包 —— 所以它在任何 runner 上都该是绿的。
+echo "== t56_heap_import.exe"
+"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t56_heap_import/main.cpp src/trace.cpp \
+    -L"$OUT" -lxmem -o "$OUT/t56_heap_import.exe"
+
 echo "== t55_guest_vertices.exe"
 "$CXX" "${FLAGS[@]}" "${d3d12_shader_flags[@]}" "${LDFLAGS_TESTS[@]}" -Isrc \
     tests/t55_guest_vertices/main.cpp src/trace.cpp \
