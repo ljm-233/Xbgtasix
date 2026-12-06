@@ -65,10 +65,8 @@ if [ "$DO_COPY" = 1 ]; then
   [ "$miss" = 0 ] || { echo "先构建：OUT=build/linux ./tools/build_linux_cross.sh"; exit 2; }
 fi
 
-# ---- 清场：残留进程会让下一次测出来的是环境噪声 -----------------------------
-ps -eo pid=,comm= | awk '$2 ~ /^game_scar|^wineserver/ {print $1}' | xargs -r kill -9 2>/dev/null
-rm -rf "$HOME/.cache/vkd3d" "$HOME"/.cache/mesa_shader_cache* 2>/dev/null
-sleep 1
+# 清理只针对下方创建的进程组。按名字杀 wineserver 或删除用户级 shader cache
+# 会影响别的 Wine 应用；冷缓存基准由 tools/bench.py 单独管理。
 
 # ---- 放 DLL：先留一份 .orig，之后 --restore 换回去 ---------------------------
 if [ "$DO_COPY" = 1 ]; then
@@ -130,14 +128,14 @@ cleanup() {
     done
     kill -KILL -- "-$pgid" 2>/dev/null
   fi
-  # wineserver 常常不随游戏退出；只收拾我们自己前缀下的那个
-  WINEPREFIX="$WINEPREFIX" wineserver -k 2>/dev/null
+  # 前缀也可能被其它会话使用，不通过 wineserver -k 终止整个前缀。
 }
 trap 'echo "== 收到中断，清理进程组 $pgid"; cleanup TERM; exit 130' INT TERM HUP
 trap 'cleanup TERM' EXIT
 
 wait "$child"
 rc=$?
+cleanup TERM
 trap - EXIT INT TERM HUP
 elapsed=$(( $(date +%s) - start ))
 
@@ -187,4 +185,4 @@ if [ -f "$XBGTASIX_LOG" ]; then
 fi
 
 echo "== 还原包内原件：$0 --restore"
-exit 0
+exit "$rc"
