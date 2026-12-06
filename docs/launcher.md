@@ -19,11 +19,11 @@ xbgtasix firstrun <包目录|exe路径> [--dry-run] [--stop] [--timeout 秒]
 
 | 命令 | 做什么 | 退出码 |
 |---|---|---|
-| `run` | 预检 → 放 DLL → 拉起 → 分类失败 → 给下一步 | 0=PASS，1=非 PASS，2=自身错误 |
+| `run` | 预检 → 备份+放 DLL → 拉起 → **退出时自动还原** → 分类失败 | 0=PASS，1=非 PASS，2=自身错误（含部署/还原失败） |
 | `check` | 解析目标 exe 的导入表，跟三个 shim 的导出表逐名字对表 | 0=全覆盖，1=缺符号，2=解析失败 |
 | `verify` | 按包自带 `layout_*.xml` 的 `<FileGroup Include="…"/>` 核对文件 | 0=完整，1=有缺失，2=找不到清单 |
 | `doctor` | OS / 显卡 / D3D12 / VC 运行库 / shim / 写权限 / 交互桌面 | 0=通过，1=有阻碍项 |
-| `restore` | 撤销 `run` 的写入：有备份就还原，没备份就删掉我们放的 DLL | 0=还原干净，1=有文件被占用，2=路径不存在 |
+| `restore` | 撤销 `run` 的写入：优先按 `.xbgtasix-deploy` 状态机还原，旧格式走兜底表 | 0=还原干净，2=路径不存在/有文件没还原成功 |
 | `firstrun` | `verify → doctor → check → run` 四步一次走完 | 同 `run`（最后一步的退出码），2=目标 exe 不存在 |
 
 ## check 与 `tools/analyze_exe.py` 的关系
@@ -58,32 +58,58 @@ xbgtasix firstrun <包目录|exe路径> [--dry-run] [--stop] [--timeout 秒]
 
 要跑起来，三个 DLL **必须**放在 exe 旁边——没有第二种办法（游戏按 exe 目录找依赖，
 用 junction 把包挂到别处，DLL 实际还是写进原包，这点已实测确认）。
-既然**要跑就必须把 DLL 放进包**，`run` 在覆盖同名文件前先把原件备份成
-`<名字>.xbgtasix-backup`；之后要撤销就交给 `restore`。
+既然**要跑就必须把 DLL 放进包**，`run` 在覆盖同名文件前先备份、跑完（含 Ctrl-C）
+自动还原。备份/还原只有一份实现：`tools/dll_deploy.sh`（bash 侧参考实现），
+启动器与它写**同一份** `state.json`，四条写包路径（`run`、`run_game.sh`、
+`run_isolated.sh --no-bwrap`、`bench.py`）共用它。
 
 | 方式 | 命令 | 行为 |
 |---|---|---|
-| 直接放入（唯一方式） | `run <包目录>` | 往包目录写 8 个 DLL；**覆盖同名文件前先备份**为 `*.xbgtasix-backup` |
-| 只检查不写 | `run <包目录> --dry-run` | 预检 + 打印"将写入/备份/启动什么"，不写文件、不起进程 |
+| 直接放入（唯一方式） | `run <包目录>` | 备份到 `.xbgtasix-deploy/originals/` 后写 8 个 DLL；进程结束自动还原 |
+| 只检查不写 | `run <包目录> --dry-run` | 预检 + 打印"将备份/写入/启动什么"，不写文件、不起进程 |
+| 包里有看不懂的残留 | `run <包目录> --force-run` | 明确接受"原件已丢失"，继续部署（还原时按记录删除那些位置） |
 
-### 备份只存"不是我们自己的"东西
+磁盘布局（**目录不存在 = 干净**，这是唯一判据）：
 
-备份的目的是保住**游戏自带的原版**。如果目标位置本来就是我们的产物（典型场景：按
-[HANDOFF](HANDOFF-GPT.md) 用 `bash cp` 手工部署过），把它存成 `*.xbgtasix-backup`
-就等于伪造一份"原版"：原件从此刻起永久消失，而 `restore` 还会报告"已还原"。
+```
+<包>/.xbgtasix-deploy/state.json      # v / state / owner{pid,boot} / entries{name:{had_original,sha256}}
+<包>/.xbgtasix-deploy/originals/<name>
+<包>/.xbgtasix-deploy.lock/{pid,boot} # 只串行化"部署/还原"这两段，带 stale 自动清理
+```
 
-所以 2026-11-24 起（`src/host/main.cpp` 的 `contains_our_marker`）：
+`state` 是 `deploying → deployed → restoring →`（成功即删目录）`/ restore_failed`。
+任何一步断掉（含 `kill -9`/断电）都停在中间态，下次启动先补还原再继续；备份只在
+**校验通过之后**才删，所以不存在"既没原件也没替身"的时刻。
+
+### 判"是不是原件"只看构建标记，不看哈希
+
+备份的目的是保住**游戏自带的原版**。判据是文件里有没有我们的构建标记
+（`contains_our_marker` / `grep -qa xbgtasix`），**不能**拿 sha256 跟当前 build 比：
+旧构建与当前 build 哈希不等，比出来就会把旧 shim 当原件存下来——本仓库的
+`GTA6.Xbox.v1.0.2.1-CYBERLEEK` 正是这么丢了 8 个原件（`.orig` 与 `.xbgtasix-backup`
+两套里都带构建标记，实测）。
 
 | 目标位置的内容 | `run` 的行为 |
 |---|---|
-| 游戏自带原版（不含我们的构建标记） | 备份成 `*.xbgtasix-backup` 后覆盖 |
-| 已经是我们自己的产物（含标记） | **不产生备份**，直接覆盖，并提示"原版不在这里，需从原始包取回" |
+| 游戏自带原版（不含标记） | 复制进 `originals/` 并记 sha256，然后覆盖 |
+| 已经是我们自己的产物（含标记） | **拒绝部署**（fail-closed），提示"原件已丢失，请从原始包取回"；`--force-run` 才继续，且还原时删除该位置 |
+| 原本就没有这个文件 | 记 `had_original=false`，还原时删除 |
 
-`restore` 也对应改了：遇到带标记的"备份"会明说**"原件已丢失"**，汇总行是
-`PASS（不完整）`，而不是假装还原成功。
+旧格式文件（`<name>.orig`、`<name>.xbgtasix-backup`）**只检测、不导入**：
+带标记 → 报"原件已丢失"；不带标记 → 报"疑似原件，请用 `xbgtasix restore` 处理"。两者都不动文件。
 
-回归测试：[`tests/t42_launcher_backup`](../tests/t42_launcher_backup/main.cpp)（21 项断言，
-黑盒驱动 `xbgtasix.exe`，不碰真包；把这条保护改回旧行为会有 3 项断言失败）。
+### 旧实现（`*.xbgtasix-backup`，已被取代）
+
+以下 2026-11-24 的行为保留作历史记录（见 [REVIEW.md](../REVIEW.md) §9）：
+覆盖前把原件存成 `<名字>.xbgtasix-backup`，`restore` 时再改回原名。
+它的问题是判据只有"备份文件在不在"，不看"备份里是谁"；带标记的目标也会被存成"原件"，
+于是 `restore` 会打印"已还原"而原件早已消失。现在这条路的文件只作为**遗留数据**被检测。
+
+回归测试：[`tests/t42_launcher_backup`](../tests/t42_launcher_backup/main.cpp)（31 项断言，
+黑盒驱动 `xbgtasix.exe`，不碰真包）。它覆盖：部署期间 `state=deployed` 且 8 个原件都在
+`originals/`、run 结束自动还原、目标已是我们的产物时**拒绝部署**（`--force-run` 才继续）、
+历史 `*.xbgtasix-backup` 只报告不导入、原件副本缺失时 `restore` 返回非 0 且 `state=restore_failed`
+（不谎报"已还原"）。
 
 `--dry-run` 是**唯一**的"先看看"开关：它只做预检并逐条打印计划（目标 exe、三个 shim 的
 来源与目的地、哪些会被备份、退出后用 `restore` 怎么恢复），不碰磁盘、不拉起进程。
@@ -93,21 +119,21 @@ xbgtasix firstrun <包目录|exe路径> [--dry-run] [--stop] [--timeout 秒]
 
 ## restore：撤销 `run` 的写入
 
-`run` 只写三样东西：备份同名 DLL、覆盖、写日志。`restore` 就是它的撤销，三个 shim 逐个走这张表：
+`run` 只写两样东西：备份 + 覆盖同名 DLL（日志不算写入，不碰）。`restore` 就是它的撤销。
 
-| 目录里的状态 | 动作 | 输出 |
+| 目录里的状态 | 动作 | 退出码 |
 |---|---|---|
-| 有 `<dll>.xbgtasix-backup` | 先删掉我们放的那份，再把备份改回原名 | `已还原 <dll>（原件已回到原位）` |
-| 没备份、但有 `<dll>` | 这个位置原本是空的，现在这份是我们放的 → 直接删 | `已移除 <dll>（原来没有同名文件）` |
-| 两个都没有 | 没事可做 | `<dll> 不在这个目录里，跳过` |
+| 有 `.xbgtasix-deploy/state.json` | 按 entries 逐个还原（原件复制回、原本没有的删掉），校验 sha256 后删备份 | 0 / 2 |
+| 只有旧格式 `*.xbgtasix-backup` | 兜底表：有备份先删 dst 再改回原名；没备份且内容等于本工具 shim 才删 | 0 / 1 / 2 |
+| 两个都没有 | 没事可做 | 0 |
 
-顺序不能反：`MoveFile` 到已存在的目标会失败，所以必须"先删 dst 再改名"。
+新格式的关键约定：
 
-收尾两件事：
-
-- 失败项（文件被游戏/杀软占用）逐条打 `!` 行，最后 `FAIL：N 项没还原成功`，退出码 1；
-- 目录里若还剩别的 `*.xbgtasix-backup`（不认识的、或刚才没还原成功的），会**列出来让人自己判断**
-  ——里面可能才是原件，不能静默当"全好了"。
+- 还原用 **unlink + rename**，绝不 `cp -f` 就地截断——Wine 下就地写会"看起来成功"，
+  而进程还在用旧映射（Linux 允许 unlink 一个已 mmap 的文件）；
+- 失败（文件被占用 / 原件副本丢失）**不删替身、不删备份**，`state=restore_failed`，
+  退出码 **2**，下次启动自动重试；
+- 旧格式兜底表里带标记的"备份"会明说**"原件已丢失"**，汇总行是 `PASS（不完整）`。
 
 **不碰**包里其它文件，尤其是 `xbgtasix.log`：它是排障证据，不是我们放的 DLL。
 
