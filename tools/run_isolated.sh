@@ -66,7 +66,9 @@ for s in "${SHIMS[@]}"; do
 done
 if [ "$NO_BWRAP" = 0 ]; then
   command -v bwrap >/dev/null || {
-    say "没有 bwrap —— 降级为不隔离模式（会写进原包）"
+    # 原来这里是"自动降级为写原包"。这意味着用户以为在跑只读隔离，
+    # 实际已经把 8 个 DLL 覆盖进 209 GB 的游戏包 —— 必须显式同意才做。
+    die "没有 bwrap：先安装（apt install bubblewrap），或显式加 --no-bwrap 承担写原包的风险"
     NO_BWRAP=1
   }
 fi
@@ -78,6 +80,9 @@ say "shim：$DLL_DIR"
 
 # ---- 不隔离模式：直接对着原包跑 --------------------------------------------
 if [ "$NO_BWRAP" = 1 ]; then
+  # dry-run 必须在任何写操作之前返回：原来这段先 cp 再判断 DRY，
+  # 于是 `--dry-run` 也会把原包的 DLL 覆盖掉（名不副实）。
+  [ "$DRY" = 1 ] && { say "dry-run：跳过复制与启动（原包不会被修改）"; exit 0; }
   say "警告：未隔离，8 个 DLL 会被写进原包（原有同名文件先存 .orig）"
   for s in "${SHIMS[@]}"; do
     [ -f "$PKG/$s" ] && [ ! -f "$PKG/$s.orig" ] && cp -f "$PKG/$s" "$PKG/$s.orig"
@@ -153,7 +158,7 @@ BWRAP=(bwrap --die-with-parent --ro-bind / / --dev-bind /dev /dev --proc /proc
 say "启动（不改原包；上限 ${SECONDS_LIMIT}s）"
 rc=0
 "${BWRAP[@]}" -- \
-  bash -c 'exec timeout -k 10 "$0" wine "$1"' "$SECONDS_LIMIT" "$EXE" \
+  bash -c 'exec timeout -k 10 "$0" "$1" "$2"' "$SECONDS_LIMIT" "$WINE" "$EXE" \
   > "$RUN/game.log" 2>&1 || rc=$?
 
 # 跑完证明原包没动
