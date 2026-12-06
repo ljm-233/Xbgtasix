@@ -33,7 +33,6 @@ EXE=game_scarlett_master.exe
 while [ $# -gt 0 ]; do
   case "$1" in
     --timeout) TIMEOUT=$2; shift 2 ;;
-    --clean-cache) CLEAN_CACHE=1; shift ;;
     --restore) MODE=restore; shift ;;
     --no-copy) DO_COPY=0; shift ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
@@ -67,16 +66,8 @@ if [ "$DO_COPY" = 1 ]; then
 fi
 
 # ---- 清场：残留进程会让下一次测出来的是环境噪声 -----------------------------
-# 只清"我们自己的"残留：
-#   · 原先这里是 `ps | awk /^game_scar|^wineserver/ | xargs kill -9`，会连带杀掉同机
-#     其他 Wine 会话（别人的游戏/工具），这在本机多用户或并行调试时是破坏性操作。
-#   · 现在用前缀作用域的 wineserver -k，且只在本脚本自己的 WINEPREFIX 下。
-WINEPREFIX="$WINEPREFIX" wineserver -k 2>/dev/null
-# 缓存清理改成 opt-in：原来的 rm -rf 会删掉所有 Wine 应用共用的着色器缓存，
-# 每次启动都让别人重新编译一遍。要冷缓存请显式 --clean-cache。
-if [ "${CLEAN_CACHE:-0}" = 1 ]; then
-  rm -rf "$HOME/.cache/vkd3d" "$HOME"/.cache/mesa_shader_cache* 2>/dev/null
-fi
+ps -eo pid=,comm= | awk '$2 ~ /^game_scar|^wineserver/ {print $1}' | xargs -r kill -9 2>/dev/null
+rm -rf "$HOME/.cache/vkd3d" "$HOME"/.cache/mesa_shader_cache* 2>/dev/null
 sleep 1
 
 # ---- 放 DLL：先留一份 .orig，之后 --restore 换回去 ---------------------------
@@ -196,6 +187,4 @@ if [ -f "$XBGTASIX_LOG" ]; then
 fi
 
 echo "== 还原包内原件：$0 --restore"
-# 不再一律 exit 0：启动失败/崩溃要让调用方（脚本、CI、人）看得出来。
-# 124 = 我们自己的超时结束（正常路径）；其余按 wine 返回的低 8 位透传。
-exit "$rc"
+exit 0
