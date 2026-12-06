@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -141,6 +142,9 @@ bool contains_our_marker(const std::wstring& path) {
 }
 
 
+
+
+
 // 读文件**尾部**：要看的是"日志末尾"，从开头读到 8MB 只能看到刚开始的那点东西。
 std::string read_text_tail(const std::wstring& path, size_t limit = 2u << 20) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -199,6 +203,593 @@ const wchar_t* kShims[] = {L"xgameruntime.dll",  L"xmem.dll",   L"d3d12_xs.dll",
                            L"xg_xs.dll",         L"XCRDAPI.dll"};
 // 上面的个数：写死 3 会在扩充 shim 后让 run/doctor 直接判"不齐"（实测 CI 就栽在这）
 constexpr int kShimCount = static_cast<int>(sizeof(kShims) / sizeof(kShims[0]));
+
+// ---------------------------------------------------------------- 部署状态机
+// 把 8 个同名 DLL 写进游戏包之前先备份、跑完再还原。与 tools/dll_deploy.sh 是**同一份**
+// 磁盘契约：<包>/.xbgtasix-deploy/{state.json,originals/<name>}，两边互相能读。
+//
+// 为什么不用 *.xbgtasix-backup 了：那条路的备份判据是"备份文件在不在"，不看"备份里是谁"。
+// 第一次备份时包里若已经是我们的 shim（手工 cp 过、上次被 kill -9、另一条路径部署过），
+// 它就把 shim 存成"原件"，之后 restore 打印"已还原"，而真正的原件早已消失——
+// 本仓库的 GTA6.Xbox.v1.0.2.1-CYBERLEEK 就是这么丢了 8 个原件（两套旧备份里都带构建标记）。
+//
+// 三条铁律（与 bash 侧一致）：
+//   1. 判"这是不是原件"用内建标记，不用 sha256 跟当前 build 比（旧构建与当前 build 哈希不等）；
+//   2. 还原用 unlink + rename，绝不就地截断（游戏还在用旧映射时，"看起来成功"最坏）；
+//   3. 备份在校验通过之后才删：被 kill -9 / 断电的任何一个瞬间，原件都还在磁盘上。
+constexpr const wchar_t* kDeployDirName = L".xbgtasix-deploy";
+constexpr const wchar_t* kDeployLockName = L".xbgtasix-deploy.lock";
+constexpr const wchar_t* kDeployProbeName = L".xbgtasix-deploy.probe";
+constexpr const char* kStateDeploying = "deploying";
+constexpr const char* kStateDeployed = "deployed";
+constexpr const char* kStateRestoring = "restoring";
+constexpr const char* kStateRestoreFailed = "restore_failed";
+
+struct DeployEntry {
+    std::string name;         // 8 个 shim 名都是 ASCII，JSON 里直接用
+    bool had_original = false;
+    std::string sha256;       // had_original 时是 64 位小写 hex
+};
+
+// ---- 纯函数区：不依赖 Windows，可单独编译与 tools/dll_deploy.sh 对表 ----
+bool starts_with(const std::string& s, const char* p) {
+    const size_t n = strlen(p);
+    return s.size() >= n && s.compare(0, n, p) == 0;
+}
+
+bool is_hex64(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
+bool is_valid_state(const std::string& s) {
+    return s == kStateDeploying || s == kStateDeployed || s == kStateRestoring ||
+           s == kStateRestoreFailed;
+}
+
+std::string sha256_hex(const unsigned char* data, size_t n) {
+    static const uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+        0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+        0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+        0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+        0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+        0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    auto rotr = [](uint32_t x, int c) { return (x >> c) | (x << (32 - c)); };
+    std::vector<unsigned char> buf;
+    if (n) buf.assign(data, data + n);
+    const uint64_t bits = static_cast<uint64_t>(n) * 8u;
+    buf.push_back(0x80);
+    while (buf.size() % 64 != 56) buf.push_back(0);
+    for (int i = 7; i >= 0; --i)
+        buf.push_back(static_cast<unsigned char>((bits >> (i * 8)) & 0xff));
+    for (size_t off = 0; off < buf.size(); off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32_t(buf[off + i * 4]) << 24) | (uint32_t(buf[off + i * 4 + 1]) << 16) |
+                   (uint32_t(buf[off + i * 4 + 2]) << 8) | uint32_t(buf[off + i * 4 + 3]);
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6],
+                  hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    char out[65];
+    for (int i = 0; i < 8; ++i) snprintf(out + i * 8, 9, "%08x", h[i]);
+    return std::string(out, 64);
+}
+
+std::string state_json_build(const char* state, unsigned long pid, const std::string& boot,
+                             const std::vector<DeployEntry>& entries) {
+    std::string s = "{\n  \"v\": 1,\n";
+    s += "  \"state\": \"";
+    s += state;
+    s += "\",\n";
+    s += "  \"owner\": {\"pid\": " + std::to_string(pid) + ", \"boot\": \"" + boot + "\"},\n";
+    s += "  \"entries\": {\n";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const DeployEntry& e = entries[i];
+        s += "    \"" + e.name + "\": {\"had_original\": ";
+        s += e.had_original ? "true" : "false";
+        s += ", \"sha256\": ";
+        s += e.had_original ? ("\"" + e.sha256 + "\"") : std::string("null");
+        s += "}";
+        if (i + 1 < entries.size()) s += ",";
+        s += "\n";
+    }
+    s += "  }\n}\n";
+    return s;
+}
+
+// 形状不认识就失败：绝不把"读不懂"当成"包里没有原件"（那会删掉 8 个 DLL）。
+bool state_json_parse(const std::string& text, std::string& state, unsigned long& pid,
+                      std::string& boot, std::vector<DeployEntry>& out) {
+    out.clear();
+    state.clear();
+    pid = 0;
+    boot.clear();
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t nl = text.find('\n', pos);
+        const std::string line =
+            text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? text.size() : nl + 1;
+        if (starts_with(line, "  \"state\": \"")) {
+            if (line.size() < 15 || line.back() != ',') return false;
+            state = line.substr(12, line.size() - 14);   // 去掉结尾的 `",`
+            if (!is_valid_state(state)) return false;
+        } else if (starts_with(line, "  \"owner\": ")) {
+            const size_t p = line.find("\"pid\": ");
+            const size_t b = line.find("\"boot\": \"");
+            if (p == std::string::npos || b == std::string::npos) return false;
+            pid = std::strtoul(line.c_str() + p + 7, nullptr, 10);
+            const size_t be = line.find('"', b + 9);
+            if (be == std::string::npos) return false;
+            boot = line.substr(b + 9, be - (b + 9));
+        } else if (starts_with(line, "    \"")) {
+            const size_t q = line.find('"', 5);
+            if (q == std::string::npos) return false;
+            DeployEntry e;
+            e.name = line.substr(5, q - 5);
+            if (!starts_with(line.substr(q), "\": {\"had_original\": ")) return false;
+            const size_t hp = line.find("\"had_original\": ", q);
+            const size_t sp = line.find(", \"sha256\": ", hp);
+            if (hp == std::string::npos || sp == std::string::npos) return false;
+            const std::string had = line.substr(hp + 16, sp - (hp + 16));
+            if (had == "true") {
+                e.had_original = true;
+                if (line.size() < sp + 13 || line[sp + 12] != '"') return false;
+                const size_t end = line.find('"', sp + 13);
+                if (end == std::string::npos) return false;
+                e.sha256 = line.substr(sp + 13, end - (sp + 13));
+                if (!is_hex64(e.sha256)) return false;
+            } else if (had == "false") {
+                if (line.substr(sp + 12, 4) != "null") return false;
+            } else {
+                return false;
+            }
+            if (e.name.empty()) return false;
+            out.push_back(e);
+        }
+    }
+    if (state.empty() || pid == 0) return false;
+    if (out.size() != static_cast<size_t>(kShimCount)) return false;
+    for (const DeployEntry& e : out) {
+        bool known = false;
+        for (const wchar_t* s : kShims) known = known || e.name == to_utf8(s);
+        if (!known) return false;
+    }
+    return true;
+}
+// ---- 纯函数区结束 ----
+
+std::wstring deploy_dir_of(const std::wstring& pkg) { return join(pkg, kDeployDirName); }
+std::wstring deploy_state_of(const std::wstring& pkg) {
+    return join(deploy_dir_of(pkg), L"state.json");
+}
+std::wstring deploy_origins_of(const std::wstring& pkg) {
+    return join(deploy_dir_of(pkg), L"originals");
+}
+std::wstring deploy_lock_of(const std::wstring& pkg) { return join(pkg, kDeployLockName); }
+
+bool write_file_bytes(const std::wstring& path, const std::string& text) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &wrote, nullptr) &&
+                    wrote == text.size();
+    CloseHandle(h);
+    return ok;
+}
+
+// 状态文件：先写 .tmp 再改名 —— 断电时看到的要么是旧状态、要么是新状态，不会是半截
+bool write_state_file(const std::wstring& pkg, const char* state, unsigned long pid,
+                      const std::string& boot, const std::vector<DeployEntry>& entries) {
+    const std::wstring path = deploy_state_of(pkg);
+    const std::wstring tmp = path + L".tmp";
+    CreateDirectoryW(deploy_dir_of(pkg).c_str(), nullptr);
+    if (!write_file_bytes(tmp, state_json_build(state, pid, boot, entries))) return false;
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::string sha256_of_file(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    std::vector<unsigned char> all;
+    unsigned char buf[65536];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
+        all.insert(all.end(), buf, buf + got);
+    CloseHandle(h);
+    return sha256_hex(all.data(), all.size());
+}
+
+// 绝不就地截断：先删目标（等价 unlink），再以"目标必须不存在"的方式复制
+bool copy_atomic(const std::wstring& src, const std::wstring& dst) {
+    if (!DeleteFileW(dst.c_str())) {
+        const DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND) return false;
+    }
+    return CopyFileW(src.c_str(), dst.c_str(), TRUE) != 0;
+}
+
+// 先复制到临时名，再改名覆盖 —— 目标 inode 只被 rename 换掉，不会被写坏
+bool copy_then_rename(const std::wstring& src, const std::wstring& tmp, const std::wstring& dst) {
+    if (!copy_atomic(src, tmp)) return false;
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool remove_tree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(join(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return !dir_exists(dir);
+    std::vector<std::wstring> files, dirs;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring p = join(dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            dirs.push_back(p);
+        } else {
+            files.push_back(p);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    for (const std::wstring& f : files) DeleteFileW(f.c_str());
+    for (const std::wstring& d : dirs) remove_tree(d);
+    return RemoveDirectoryW(dir.c_str()) != 0;
+}
+
+bool pid_alive(unsigned long pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;   // 打不开≠死了：当作活着
+    const DWORD w = WaitForSingleObject(h, 0);
+    CloseHandle(h);
+    return w == WAIT_TIMEOUT;
+}
+
+// Windows 上没有 /proc：boot 记空串，bash 侧只做 pid 判活（空 boot 视为 unknown）
+std::string current_boot_id() { return {}; }
+
+bool g_deploy_lock_held = false;
+std::wstring g_deploy_pkg;          // 非空 = 已经部署、退出前必须还原
+
+bool deploy_lock_acquire(const std::wstring& pkg, bool force) {
+    const std::wstring lock = deploy_lock_of(pkg);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (CreateDirectoryW(lock.c_str(), nullptr)) {
+            g_deploy_lock_held = true;
+            write_file_bytes(join(lock, L"pid"), std::to_string(GetCurrentProcessId()) + "\n");
+            write_file_bytes(join(lock, L"boot"), current_boot_id() + "\n");
+            return true;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            say("  ! 建不了包锁：%s err=%lu", to_utf8(lock).c_str(), GetLastError());
+            return false;
+        }
+        unsigned long holder = 0;
+        {
+            const std::string txt = read_text(join(lock, L"pid"));
+            holder = static_cast<unsigned long>(std::strtoul(txt.c_str(), nullptr, 10));
+        }
+        if (pid_alive(holder) && !force) {
+            say("  ! 包锁被 pid %lu 持有：%s（另一个部署/还原正在进行）", holder,
+                to_utf8(lock).c_str());
+            return false;
+        }
+        say("  清理失效的包锁（pid %lu %s）", holder, pid_alive(holder) ? "被 --force-run 接管" : "已不在");
+        remove_tree(lock);
+    }
+    say("  ! 包锁清理不掉：%s", to_utf8(lock).c_str());
+    return false;
+}
+
+void deploy_lock_release(const std::wstring& pkg) {
+    if (!g_deploy_lock_held) return;
+    remove_tree(deploy_lock_of(pkg));
+    g_deploy_lock_held = false;
+}
+
+// 前提：已持锁、state.json 存在且可解析。幂等：可以重复调用。
+int restore_deploy_locked(const std::wstring& pkg) {
+    std::string state, boot;
+    unsigned long owner = 0;
+    std::vector<DeployEntry> entries;
+    if (!state_json_parse(read_text(deploy_state_of(pkg)), state, owner, boot, entries)) {
+        say("  ! 状态文件读不出来：%s", to_utf8(deploy_state_of(pkg)).c_str());
+        return 2;
+    }
+    if (pid_alive(owner) && owner != GetCurrentProcessId()) {
+        say("  ! 包正被 pid %lu 使用，拒绝还原（先结束它）", owner);
+        return 2;
+    }
+    if (!write_state_file(pkg, kStateRestoring, owner, boot, entries)) {
+        say("  ! 写不了状态文件：%s", to_utf8(deploy_state_of(pkg)).c_str());
+        return 2;
+    }
+    const std::wstring dd = deploy_dir_of(pkg);
+    const std::wstring origins = deploy_origins_of(pkg);
+    bool failed = false;
+    for (const DeployEntry& e : entries) {
+        const std::wstring dst = join(pkg, to_wide(e.name));
+        if (e.had_original) {
+            const std::wstring src = join(origins, to_wide(e.name));
+            if (file_exists(src)) {
+                if (!copy_then_rename(src, join(dd, std::wstring(L".tmp.") + to_wide(e.name)), dst)) {
+                    say("  ! 还原失败：%s（文件被占用？）", e.name.c_str());
+                    failed = true;
+                    continue;
+                }
+            } else if (file_exists(dst) && sha256_of_file(dst) == e.sha256) {
+                // 上一次已经还原过（幂等重入），继续
+            } else {
+                say("  ! 还原失败：%s（原件副本不见了：%s）", e.name.c_str(),
+                    to_utf8(src).c_str());
+                failed = true;
+                continue;
+            }
+            const std::string got = sha256_of_file(dst);
+            if (got != e.sha256) {
+                say("  ! 还原后校验不通过：%s（期望 %.16s…，实得 %.16s…）", e.name.c_str(),
+                    e.sha256.c_str(), got.c_str());
+                failed = true;
+            }
+        } else {
+            if (dir_exists(dst)) {
+                say("  ! 还原失败：%s 变成了目录，不敢删", e.name.c_str());
+                failed = true;
+                continue;
+            }
+            if (file_exists(dst) && !DeleteFileW(dst.c_str())) {
+                say("  ! 删除失败：%s err=%lu", e.name.c_str(), GetLastError());
+                failed = true;
+            }
+        }
+    }
+    if (failed) {
+        write_state_file(pkg, kStateRestoreFailed, owner, boot, entries);
+        say("  ! 还原没做完：备份与包锁都保留在 %s（下次启动会再试）", to_utf8(dd).c_str());
+        return 2;
+    }
+    remove_tree(dd);          // 校验通过之后才删备份，顺序不能反
+    if (dir_exists(dd)) {
+        say("  ! 备份目录删不掉：%s", to_utf8(dd).c_str());
+        return 2;
+    }
+    return 0;
+}
+
+int restore_shims(const std::wstring& pkg, bool force) {
+    const std::wstring dd = deploy_dir_of(pkg);
+    if (!dir_exists(dd)) {
+        if (g_deploy_lock_held) deploy_lock_release(pkg);
+        else if (dir_exists(deploy_lock_of(pkg))) remove_tree(deploy_lock_of(pkg));
+        say("没有待还原的部署（%s 不存在）", to_utf8(dd).c_str());
+        return 0;
+    }
+    if (!g_deploy_lock_held && !deploy_lock_acquire(pkg, force)) return 2;
+    if (!file_exists(deploy_state_of(pkg))) {
+        if (!force) {
+            say("  ! 备份目录存在但状态文件读不出来：%s", to_utf8(dd).c_str());
+            say("    确认 originals/ 里是什么之后删掉它，或加 --force 放弃");
+            return 2;
+        }
+        say("  --force：放弃无法识别的备份目录 %s", to_utf8(dd).c_str());
+        remove_tree(dd);
+        deploy_lock_release(pkg);
+        return 0;
+    }
+    const int rc = restore_deploy_locked(pkg);
+    if (rc != 0) return rc;                 // 失败：留备份与包锁
+    deploy_lock_release(pkg);
+    say("已还原 %d 个 DLL", kShimCount);
+    return 0;
+}
+
+// 备份 + 部署。成功返回 0 且锁保持到 restore_shims（同一进程内）。
+int deploy_shims(const std::wstring& pkg, const std::wstring& dll_dir, bool force) {
+    const std::wstring dd = deploy_dir_of(pkg);
+    const std::wstring origins = deploy_origins_of(pkg);
+
+    // 预检：只读介质/权限不对时一个字节都不动
+    {
+        const std::wstring probe = join(pkg, kDeployProbeName);
+        HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            say("  ! 包目录不可写：%s（只读介质 / 权限 / 网络盘？）", to_utf8(pkg).c_str());
+            return 2;
+        }
+        CloseHandle(h);
+        DeleteFileW(probe.c_str());
+    }
+
+    int same = 0;
+    for (const wchar_t* s : kShims)
+        if (same_file(join(dll_dir, s), join(pkg, s))) ++same;
+    if (same == kShimCount) {
+        say("  shim 与包内是同一个文件（%s），不需要部署", to_utf8(dll_dir).c_str());
+        return 0;
+    }
+    if (same > 0) {
+        say("  ! %d 个 shim 与包内同路径混在一起 —— 先把 shim 目录与包目录分开", same);
+        return 2;
+    }
+
+    if (!deploy_lock_acquire(pkg, force)) return 2;
+
+    std::string state, boot;
+    unsigned long owner = 0;
+    std::vector<DeployEntry> prev;
+    if (file_exists(deploy_state_of(pkg))) {
+        if (!state_json_parse(read_text(deploy_state_of(pkg)), state, owner, boot, prev)) {
+            if (!force) {
+                say("  ! 备份目录存在但状态文件读不出来：%s", to_utf8(dd).c_str());
+                say("    确认后删掉它，或加 --force-run");
+                deploy_lock_release(pkg);
+                return 2;
+            }
+            say("  --force-run：放弃无法识别的备份目录 %s", to_utf8(dd).c_str());
+            remove_tree(dd);
+        } else if (pid_alive(owner) && owner != GetCurrentProcessId() && !force) {
+            say("  ! 这个包正被 pid %lu 使用（state=%s）", owner, state.c_str());
+            say("    别并发跑同一个包；确认对方已死可加 --force-run");
+            deploy_lock_release(pkg);
+            return 2;
+        } else {
+            if (pid_alive(owner) && owner != GetCurrentProcessId()) {
+                say("  --force-run：接管 pid %lu 的部署（state=%s）", owner, state.c_str());
+            } else {
+                say("上次部署没有还原（state=%s, pid %lu 已退出）—— 先还原", state.c_str(), owner);
+            }
+            if (restore_deploy_locked(pkg) != 0) {
+                if (!force) {
+                    deploy_lock_release(pkg);
+                    return 2;
+                }
+                say("  --force-run：还原失败，继续部署（原件状态见上面 ! 行）");
+            }
+        }
+    }
+
+    // 旧格式（*.orig / *.xbgtasix-backup）只报告、不导入：本机那两套里都是我们的旧构建
+    for (const wchar_t* s : kShims) {
+        const std::wstring base = join(pkg, s);
+        for (const wchar_t* suffix : {L".orig", L".xbgtasix-backup"}) {
+            const std::wstring f = base + suffix;
+            if (!file_exists(f)) continue;
+            if (contains_our_marker(f)) {
+                say("  ! 旧备份 %s 里是我们的产物 —— 原件已丢失，请从原始包取回",
+                    to_utf8(base_of(f)).c_str());
+            } else {
+                say("  ? 旧备份 %s 疑似原件 —— 未导入（确认后可用 xbgtasix restore 处理）",
+                    to_utf8(base_of(f)).c_str());
+            }
+        }
+    }
+
+    std::vector<DeployEntry> entries;
+    std::vector<std::string> unknown;
+    for (const wchar_t* s : kShims) {
+        const std::wstring dst = join(pkg, s);
+        DeployEntry e;
+        e.name = to_utf8(s);
+        if (dir_exists(dst)) {
+            say("  ! 落点不能是目录：%s", to_utf8(dst).c_str());
+            deploy_lock_release(pkg);
+            return 2;
+        }
+        if (!file_exists(dst)) {
+            e.had_original = false;
+        } else if (contains_our_marker(dst)) {
+            unknown.push_back(e.name);       // 已经是我们的产物：绝不把它存成原件
+            e.had_original = false;
+        } else {
+            e.sha256 = sha256_of_file(dst);
+            if (e.sha256.empty()) {
+                say("  ! 读不了 %s", to_utf8(dst).c_str());
+                deploy_lock_release(pkg);
+                return 2;
+            }
+            e.had_original = true;
+        }
+        entries.push_back(e);
+    }
+    if (!unknown.empty()) {
+        say("  ! 包内 %zu 个位置已经是我们的产物，且没有原件记录：", unknown.size());
+        for (const std::string& n : unknown)
+            say("    %s —— 原件已丢失，请从原始包取回同名 DLL", n.c_str());
+        if (!force) {
+            say("  ! 拒绝部署：继续会把「删除」写进还原计划。确认后加 --force-run 继续");
+            deploy_lock_release(pkg);
+            return 2;
+        }
+        say("  --force-run：继续部署；还原时会删除这些位置的文件");
+    }
+
+    const unsigned long me = GetCurrentProcessId();
+    if (!write_state_file(pkg, kStateDeploying, me, boot, entries)) {
+        say("  ! 写不了状态文件：%s", to_utf8(deploy_state_of(pkg)).c_str());
+        deploy_lock_release(pkg);
+        return 2;
+    }
+    CreateDirectoryW(dd.c_str(), nullptr);
+    CreateDirectoryW(origins.c_str(), nullptr);
+
+    auto rollback = [&](const char* why) {
+        say("  ! 部署没做完（%s），回滚到部署前", why);
+        if (restore_deploy_locked(pkg) == 0) {
+            deploy_lock_release(pkg);
+            say("  已回滚：包内文件与部署前一致");
+        } else {
+            say("  ! 回滚也失败了：原件与状态保留在 %s", to_utf8(dd).c_str());
+        }
+        return 2;
+    };
+
+    // 先把副本落盘并校验，再动包里的 DLL：任何时刻原件都还有一份
+    for (const DeployEntry& e : entries) {
+        if (!e.had_original) continue;
+        const std::wstring src = join(pkg, to_wide(e.name));
+        const std::wstring dst = join(origins, to_wide(e.name));
+        if (!copy_atomic(src, dst)) return rollback((e.name + " 备份失败").c_str());
+        if (sha256_of_file(dst) != e.sha256) return rollback((e.name + " 备份校验不通过").c_str());
+    }
+    for (const DeployEntry& e : entries) {
+        if (!copy_atomic(join(dll_dir, to_wide(e.name)), join(pkg, to_wide(e.name))))
+            return rollback((e.name + " 拷贝失败").c_str());
+    }
+    if (!write_state_file(pkg, kStateDeployed, me, boot, entries)) {
+        return rollback("写 deployed 状态失败");
+    }
+    g_deploy_pkg = pkg;
+    say("已部署 %d 个 DLL，原件在 %s", kShimCount, to_utf8(origins).c_str());
+    return 0;
+}
+
+// run 的任意出口都走这里：先把日志读完/打完，再还原（还原失败时证据还在）
+int restore_and_return(int rc) {
+    if (g_deploy_pkg.empty()) return rc;
+    const std::wstring pkg = g_deploy_pkg;
+    g_deploy_pkg.clear();
+    if (restore_shims(pkg, false) != 0) {
+        say("!! 还原失败：包内仍是我们的 DLL，原件与状态保留在 %s", to_utf8(deploy_dir_of(pkg)).c_str());
+        return 2;
+    }
+    return rc;
+}
 
 // 找 shim 所在目录：优先 --dll-dir，其次自身目录
 std::wstring resolve_dll_dir(const std::wstring& explicit_dir) {
@@ -871,7 +1462,8 @@ int cmd_doctor(const std::wstring& dll_dir_in) {
 
 // ---------------------------------------------------------------- run
 struct RunOptions {
-    bool dry_run = false;   // 只预检，不写任何文件、不启动进程
+    bool dry_run = false;   // 只预检：不写任何文件、不启动进程
+    bool force_run = false; // 包里有看不懂的残留（原件已丢失等）时强行部署
     bool stop_mode = false;
     int timeout_sec = 180;
     std::wstring dll_dir;
@@ -1029,11 +1621,10 @@ int cmd_run(const std::wstring& target_in, const RunOptions& opt) {
                 say("  %s 已就位（同一文件）", to_utf8(sh).c_str());
             } else if (file_exists(dst)) {
                 if (contains_our_marker(dst)) {
-                    say("  %s 已是我们自己的产物，将直接覆盖（不产生 .xbgtasix-backup）",
+                    say("  %s 已是我们自己的产物 —— 原件无法备份（会报「原件已丢失」）",
                         to_utf8(sh).c_str());
                 } else {
-                    say("  将备份 %s -> %s.xbgtasix-backup 后覆盖", to_utf8(sh).c_str(),
-                        to_utf8(sh).c_str());
+                    say("  将备份 %s -> .xbgtasix-deploy/originals/ 后覆盖", to_utf8(sh).c_str());
                 }
             } else {
                 say("  将写入 %s", to_utf8(dst).c_str());
@@ -1045,60 +1636,9 @@ int cmd_run(const std::wstring& target_in, const RunOptions& opt) {
         return 0;
     }
 
-    // 拷贝三个 shim。覆盖同名文件前必须备份：一次坏构建不至于把包里的原文件永久改坏。
-    int copied = 0;
-    for (const wchar_t* s : kShims) {
-        const std::wstring src = join(dll_dir, s);
-        const std::wstring dst = join(run_dir, s);
-        if (same_file(src, dst)) {
-            ++copied;   // 自己拷自己会得 ERROR_SHARING_VIOLATION，当成已就位
-            continue;
-        }
-        if (file_exists(dst)) {
-            const std::wstring bak = dst + L".xbgtasix-backup";
-            bool ok = false;
-            if (file_exists(bak)) {
-                // 备份已存在：原文件在备份里，dst 是上次我们放的，删掉 dst 就好，
-                // 绝不能拿 dst 覆盖备份，否则第一次的原文件就永久没了。
-                // 但"备份里到底是什么"值得看一眼：如果连备份都带我们的构建标记，
-                // 说明原件早就没了（历史事故），这件事不能只让 restore 说。
-                if (contains_our_marker(bak)) {
-                    say("  ? %s 的备份其实是我们自己的旧产物 —— 原件已丢失，"
-                        "需要从原始包取回这个 DLL", to_utf8(s).c_str());
-                }
-                ok = DeleteFileW(dst.c_str()) != 0;
-                if (ok) say("  备份已在，原文件保留在 %s", to_utf8(bak).c_str());
-            } else if (contains_our_marker(dst)) {
-                // 目标本身已经是我们的产物（可能是上一次用 bash cp 手工部署的，也可能是旧 build）。
-                // 这种情况**没有原件可备份**：把它存成 .xbgtasix-backup 等于伪造一份"原版"，
-                // 以后 restore 会把一个 shim 当原件搬回去。所以直接覆盖，不产生备份。
-                ok = true;
-                say("  %s 已经是我们自己的产物（原版不在这里）——不写入 .xbgtasix-backup",
-                    to_utf8(s).c_str());
-                say("             如果这个位置本该有游戏自带的原版，请从原始包重新取回");
-            } else {
-                ok = MoveFileW(dst.c_str(), bak.c_str()) != 0;
-                if (ok) {
-                    say("  已备份 %s -> %s", to_utf8(base_of(dst)).c_str(), to_utf8(bak).c_str());
-                }
-            }
-            if (!ok) {
-                say("  ! 备份失败 %s err=%lu —— 中止，包里的原文件没动", to_utf8(s).c_str(),
-                    GetLastError());
-                return 2;
-            }
-        }
-        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
-            ++copied;
-        } else {
-            say("  ! 拷贝失败 %s err=%lu", to_utf8(s).c_str(), GetLastError());
-        }
-    }
-    say("已放置        %d/%d 个 DLL", copied, kShimCount);
-    if (copied != kShimCount) {
-        say("错误：DLL 没放全，后面必然起不来");
-        return 2;
-    }
+    // 备份 + 拷贝交给部署状态机（与 tools/dll_deploy.sh 同一份 state.json 契约）：
+    // 判"是不是原件"用构建标记而不是"备份文件在不在"，并且跑完自动还原。
+    if (deploy_shims(run_dir, dll_dir, opt.force_run) != 0) return 2;
 
     // 日志路径：--log 优先，否则游戏目录 -> %LOCALAPPDATA% -> 临时目录
     std::wstring log_path = opt.log_path.empty() ? join(run_dir, L"xbgtasix.log") : opt.log_path;
@@ -1242,7 +1782,7 @@ int cmd_run(const std::wstring& target_in, const RunOptions& opt) {
                 say("              先用 `xbgtasix doctor` 做环境自检，再带 --stop 重跑");
                 break;
         }
-        return 2;
+        return restore_and_return(2);
     }
     const DWORD wait = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(opt.timeout_sec) * 1000);
     unsigned long code = 124;
@@ -1259,7 +1799,7 @@ int cmd_run(const std::wstring& target_in, const RunOptions& opt) {
             say("错误          读不到退出码 err=%lu", e);
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
-            return 2;
+            return restore_and_return(2);
         }
         code = ec;
     }
@@ -1318,7 +1858,8 @@ int cmd_run(const std::wstring& target_in, const RunOptions& opt) {
 
     section("下一步");
     say("%s", advice_for(kind, unimpl_total, to_utf8(log_path)).c_str());
-    return (kind == "PASS") ? 0 : 1;
+    // 还原放在最后：日志已经读完/打完，还原失败时这一跑的证据还在
+    return restore_and_return((kind == "PASS") ? 0 : 1);
 }
 
 // ---------------------------------------------------------------- restore
@@ -1369,6 +1910,14 @@ int cmd_restore(const std::wstring& target_in, std::wstring dll_dir, bool force 
         return 2;
     }
 
+    // 新格式（.xbgtasix-deploy/state.json）优先：它是跑完没还原的那次部署留下的
+    if (file_exists(deploy_state_of(dir))) {
+        section("还原（.xbgtasix-deploy）");
+        say("目标目录      %s", to_utf8(dir).c_str());
+        const int rc = restore_shims(dir, force);
+        say("");
+        return rc == 0 ? 0 : 2;
+    }
     section("还原");
     say("目标目录      %s", to_utf8(dir).c_str());
 
@@ -1632,7 +2181,7 @@ int interactive_menu() {
 void usage() {
     printf("xbgtasix %s —— Xbox GDK 兼容层的启动器/诊断工具\n\n", kVersion);
     printf("用法：\n");
-    printf("  xbgtasix run    <exe|包目录> [--dry-run] [--stop] [--timeout 秒]"
+    printf("  xbgtasix run    <exe|包目录> [--dry-run] [--stop] [--timeout 秒] [--force-run]"
            " [--dll-dir 目录] [--log 文件]\n");
     printf("  xbgtasix check  <exe> [--dll-dir 目录]\n");
     printf("  xbgtasix verify <包目录>\n");
@@ -1641,7 +2190,8 @@ void usage() {
     printf("  xbgtasix doctor\n");
     printf("  xbgtasix --version\n\n");
     printf("说明：\n");
-    printf("  run     把三个 DLL 放到游戏旁边，拉起进程，按退出码分类并给出下一步\n");
+    printf("  run     备份后把 8 个 DLL 放到游戏旁边，拉起进程，退出时自动还原；"
+           "按退出码分类\n");
     printf("  check   解析游戏的导入表，跟我们的导出面逐名字对表\n");
     printf("  verify  按包自带 layout 清单核对文件完整性\n");
     printf("  doctor  显卡/驱动/VC 运行库/写权限/交互桌面自检\n");
@@ -1783,6 +2333,8 @@ int main(int argc, char** argv) {
             return 2;
         } else if (a == "--log" && i + 1 < argc) {
             ro.log_path = to_wide(argv[++i]);
+        } else if (a == "--force-run") {
+            ro.force_run = true;
         } else if (a == "--force") {
             force_flag = true;
         } else if (a == "--stop") {
