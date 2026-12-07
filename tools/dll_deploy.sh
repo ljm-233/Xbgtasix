@@ -426,15 +426,14 @@ dd_deploy() {
     else
       dd_say "上次部署没有还原（state=$DD_STATE_VAL, pid ${DD_OWNER_PID:-?} 已退出）—— 先还原"
     fi
+    # Even --force must not overwrite an existing recovery plan after a
+    # failed restore, or start a new transaction before cleanup succeeds.
     if ! dd_restore_inner; then
-      if [ "$force" != 1 ]; then
-        dd_lock_release
-        return 2
-      fi
-      dd_warn "--force-run：还原失败，继续部署（原件状态见上面 !! 行）"
-    else
-      dd_finish_success || true
+      dd_warn "还原失败：保留原件与恢复记录，拒绝重新部署"
+      dd_lock_release
+      return 2
     fi
+    dd_finish_success || { dd_lock_release; return 2; }
   fi
 
   dd_report_legacy

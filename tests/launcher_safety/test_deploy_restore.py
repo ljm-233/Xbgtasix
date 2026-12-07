@@ -231,6 +231,61 @@ cp() {
         self.assertEqual(backup.read_bytes(), b"corrupted backup")
         self.assertEqual(self.state_json()["state"], "restore_failed")
 
+    def test_force_deploy_preserves_failed_recovery_plan(self):
+        before = self.dll_contents()
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        backup = self.pkg / STATE_DIR / "originals" / "xmem.dll"
+        saved = backup.read_bytes()
+        backup.write_bytes(b"corrupted backup")
+        current = (self.pkg / "xmem.dll").read_bytes()
+        entries = self.state_json()["entries"]
+
+        r = self.deploy("--force", "--owner-pid", "909091")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.state_json()["state"], "restore_failed")
+        self.assertEqual(self.state_json()["entries"], entries)
+        self.assertEqual(backup.read_bytes(), b"corrupted backup")
+        self.assertEqual((self.pkg / "xmem.dll").read_bytes(), current)
+        self.assertEqual((self.pkg / STATE_DIR / "originals" / "chad.dll").read_bytes(),
+                         before["chad.dll"])
+
+        backup.write_bytes(saved)
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dll_contents(), before)
+        self.assert_clean()
+
+    def test_deploy_stops_when_previous_recovery_cleanup_fails(self):
+        before = self.dll_contents()
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        entries = self.state_json()["entries"]
+        prelude = self.base / "prelude.sh"
+        original_prelude = prelude.read_bytes()
+        with prelude.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(r'''
+rm() {
+    case "${@: -1}" in
+        "$PKG/.xbgtasix-deploy") return 1 ;;
+    esac
+    builtin command rm "$@"
+}
+''')
+        r = self.deploy("--force", "--owner-pid", "909091")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.state_json()["state"], "restoring")
+        self.assertEqual(self.state_json()["entries"], entries)
+        self.assertEqual(self.dll_contents(), before)
+        self.assertEqual((self.pkg / STATE_DIR / "originals" / "xmem.dll").read_bytes(),
+                         before["xmem.dll"])
+
+        prelude.write_bytes(original_prelude)
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dll_contents(), before)
+        self.assert_clean()
+
     def test_corrupted_backup_cannot_overwrite_already_restored_original(self):
         before = self.dll_contents()
         r = self.deploy("--owner-pid", "909090")
