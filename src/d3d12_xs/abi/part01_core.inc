@@ -73,6 +73,12 @@ struct DeviceProxy {
     const UINT8 out_of_line_flags = 0;
     FrameEvents frame_events{};
     GuestBufferAliases guest_buffers{};
+    diag::SampleTargets sample_targets{};
+    diag::ConstantSnapshots constant_snapshots{};
+    detail::PlacedRawViews placed_views{};
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    detail::StreamRootCache stream_roots{};
+#endif
 };
 static_assert(sizeof(void*) == 8 && offsetof(DeviceProxy, vtable) == 0 &&
               offsetof(DeviceProxy, pc) == 8 && offsetof(DeviceProxy, out_of_line_flags) == 0x18);
@@ -223,26 +229,19 @@ inline HRESULT WINAPI schedule_frame_event_x(DeviceProxy* self, UINT type, UINT 
 
 inline HRESULT WINAPI wait_frame_event_x(DeviceProxy* self, UINT type, UINT timeout_ms,
                                           const void* block, UINT flags, UINT64* token) {
-    // 实测调用点 game+0x2482448：`call *0x280(%rax)`（槽 80）+ `js -> int3`，
-    // 也就是**只检查返回值非负**。带 flags=0x2 / block 的形态以前会返回 E_NOTIMPL，
-    // 直接把游戏送进断言。这里改成"永远成功"：本移植的帧事件是本地实现，
-    // 等待语义退化为立即返回（记录参数，便于日后补真实等待）。
-    // 主机 ABI 的 flags 语义（t41 断言 + 游戏实测）：
-    //   0   = 正常等待
-    //   0x2 = 游戏帧循环里用的形态（实测 game+0x2482448，只检查返回值非负）
-    //   其它（含 0x1）= 不支持，必须返回 E_NOTIMPL 且**不动 token**
-    HRESULT hr;
-    if (flags == 0 && !block) {
-        hr = self->frame_events.wait(type, timeout_ms, token);
-    } else if (flags == 0x2) {
-        hr = S_OK;
-    } else {
-        hr = E_NOTIMPL;
+    // PROCESS_TOKEN_ON_TIMEOUT lets the title start a new frame from an
+    // origin poll. A timeout is reported as S_FALSE with that token.
+    constexpr UINT process_token_on_timeout = 0x2;
+    const HRESULT hr = block || (flags & ~process_token_on_timeout) ? E_NOTIMPL :
+        self->frame_events.wait(type, timeout_ms, token, (flags & process_token_on_timeout) != 0);
+    static std::atomic<unsigned> calls{0};
+    const unsigned call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call <= 12 || (call & (call - 1)) == 0 || (FAILED(hr) && flags != 0)) {
+        const UINT64 issued = SUCCEEDED(hr) && token ? *token : 0;
+        xbgtasix::logf("[d3d12_xs] device slot 80 WaitFrameEventX type=%u timeout=%u block=%p "
+                       "flags=0x%x token=0x%llx hr=0x%08lx", type, timeout_ms, block, flags,
+                       static_cast<unsigned long long>(issued), static_cast<unsigned long>(hr));
     }
-    const UINT64 issued = SUCCEEDED(hr) && token ? *token : 0;
-    xbgtasix::logf("[d3d12_xs] device slot 80 WaitFrameEventX type=%u timeout=%u block=%p "
-                   "flags=0x%x token=0x%llx hr=0x%08lx", type, timeout_ms, block, flags,
-                   static_cast<unsigned long long>(issued), static_cast<unsigned long>(hr));
     return hr;
 }
 

@@ -196,6 +196,19 @@ ONLY=xapu ./tools/build_linux_cross.sh
 ./tools/verify_audio.sh
 ```
 
+Windows 的槽 86 Xbox 着色器翻译可链接本地 VIctory 源码中的
+`victory-shader`。在 MinGW 的编译器和 `dlltool` 已加入 `PATH` 的
+环境中运行下面两条命令。把第一条命令输出的静态库路径用于构建。
+
+```bash
+python tools/build_shader_bridge.py /path/to/VIctory
+XBGTASIX_SHADER_BRIDGE_LIB=/path/to/libxbgtasix_shader_bridge.a ./build.sh
+```
+
+链接翻译桥的构建默认采用 64 字节的 Xbox 视图描述符步进。
+`XBGTASIX_DRED=1` 记录设备移除信息。`XBGTASIX_READBACK=1` 抽样读回渲染纹理，
+并记录像素着色器的执行次数。
+
 ### 跑游戏
 
 | 命令 | 写原包 | 用途 | 注意 |

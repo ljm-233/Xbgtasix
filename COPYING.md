@@ -39,6 +39,22 @@ Xbox, Xbox Series, GDK, DirectX and Windows are trademarks of Microsoft Corporat
 
 Nothing here claims any right to those marks, and no official SDK is redistributed.
 
+## Behaviour references from other compatibility layers
+
+Slot 133's host precondition check (`src/xmem/xmem.cpp`, "宿主 D3D12 堆导入判定") was
+written after reading two other free-software projects. **No source code is copied**;
+what is used is the observable contract of an interface, restated in this project's own
+terms:
+
+| Project | Licence | What was read | Where it is used |
+|---|---|---|---|
+| [larp](https://github.com/gamingwithhomie/larp) (VIctory community fork) | GPL-3.0-or-later | which console-side hooks a title under this GDK build needs (`apps/larp/src/hooks.rs`: the write-combined heap capacities, the audio mix lock, the constant-buffer alignment), used as a **requirements list**, not as code | the gap matrix in `build/gap-matrix-larp.md`; the reasoning behind "a heap import cannot fix an interior address" |
+| [vkd3d](https://gitlab.winehq.org/wine/vkd3d) | LGPL-2.1-or-later | the four `VirtualQuery` checks in `d3d12_device_OpenExistingHeapFromAddress` (`libs/vkd3d/device.c`) | re-implemented independently as a *classification* (`XMemHeapImportCheck`) so the reason a title address cannot be imported is named instead of guessed |
+
+larp is GPL-3.0-or-later like this repository, so even verbatim reuse would be
+licence-compatible; the citations above are kept anyway, per `AGENTS.md`'s
+"never fabricate evidence" rule.
+
 ## Documentation and logs
 
 Log excerpts, pixel read-back values and disassembly fragments under `docs/` were produced by local

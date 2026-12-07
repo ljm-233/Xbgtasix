@@ -15,12 +15,21 @@ Slot device_slot() {
     // if constexpr (N == 24) return reinterpret_cast<Slot>(&create_heap_x);
     // 主机设备 17 = CreateConstantBufferView（PORTING.md）。以前同号转发到桌面
     // CreateDepthStencilView，CBV 会被当成 DSV 建，描述符内容全错。
-    // ⚠ 实测（2026-11-26 18:40）：接上之后日志里只出现 1 次 CBV，随后进程
-    // `NtTerminateProcess exit_code 3`（**主动退出**，不是崩溃），且连续 6 次复现。
-    // 所以先用环境开关做单变量：默认关闭，XBGTASIX_CBV17=1 才启用。
+    // 兼容入口同时转换描述符句柄、常量数据地址和字节对齐。
     if constexpr (N == 17) {
         static const bool on = cfg::get().cbv17;
         if (on) return reinterpret_cast<Slot>(&create_cbv);
+    }
+    if constexpr (N == 20) {
+        if (diag::readback_enabled()) return reinterpret_cast<Slot>(&create_rtv);
+    }
+    if (cfg::get().view_stride64) {
+        if constexpr (N == 15) return reinterpret_cast<Slot>(&get_descriptor_increment_x);
+        if constexpr (N == 23) return reinterpret_cast<Slot>(&copy_descriptor_ranges_x);
+        if constexpr (N == 24) return reinterpret_cast<Slot>(&copy_descriptors_simple_x);
+    }
+    if constexpr (N == 70) {
+        if (cfg::get().placed_srv) return reinterpret_cast<Slot>(&create_placed_raw_srv_x);
     }
     // 实验记录（别重复踩）：按 docs/host-vtable-offset.md 把 15/20/21 接到
     // GetDescriptorHandleIncrementSize / CreateRTV / CreateDSV 之后，

@@ -247,21 +247,21 @@ int main() {
                                   dir);
         ok(r.code == 0, "run 正常程序退出码 0", "rc=" + std::to_string(r.code));
         ok(contains(r.output, "分类          PASS"), "分类为 PASS");
-        // shim 数量会随需求增长（3 -> 8），断言不能写死具体数字：
-        // 只要求 n/n 形式，且 n >= 3
-        ok(contains(r.output, "/"), "run 报告了放置数量");
+        // 部署/还原改成状态机之后，`run` 不再打印 "已放置 n/n"：
+        //   - 真要部署时打 "已部署 N 个 DLL，原件在 …"（N = 8，不写死数字，只要求 >= 3）
+        //   - shim 目录与包目录本来就是同一个文件时打 "…不需要部署"（CI 里 probe 就放在
+        //     build\ 下，8 个 DLL 也在这儿，这条分支才是常态）
+        // 两种情况都算"shim 已就位"；关键是别把断言退化成"什么都没验"。
         {
-            const size_t p = r.output.find("已放置");
-            bool okn = false;
+            bool placed = false;
+            const size_t p = r.output.find("已部署");
             if (p != std::string::npos) {
-                const size_t slash = r.output.find('/', p);
-                if (slash != std::string::npos) {
-                    const int n1 = std::atoi(r.output.c_str() + p + 9);
-                    const int n2 = std::atoi(r.output.c_str() + slash + 1);
-                    okn = (n1 == n2 && n1 >= 3);
-                }
+                const size_t sp = r.output.find(' ', p);
+                const int n = sp == std::string::npos ? 0 : std::atoi(r.output.c_str() + sp + 1);
+                placed = (n >= 3);
             }
-            ok(okn, "所有 shim 都放到位（n/n 且 n>=3）");
+            ok(placed || contains(r.output, "不需要部署"),
+               "shim 已就位（部署了 N>=3 个，或本来就在同一个目录）");
         }
     } else {
         // 以前只打一行日志就继续，于是"探针缺失"的测试照样 PASS

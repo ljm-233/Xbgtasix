@@ -49,7 +49,15 @@ struct Config {
 
     // ---- 行为实验类（默认值必须与重构前一致）----
     bool pso_skip_graphics = env_on_unless_zero("XBGTASIX_PSO_SKIP_GRAPHICS");   // 图形字节码不进 compute PSO
-    bool cbv17 = env_on("XBGTASIX_CBV17", false);                          // 设备槽 17 = CBV
+    bool cbv17 = env_on("XBGTASIX_CBV17", true);                           // 设备槽 17 = CBV
+    bool pso86 = env_on("XBGTASIX_PSO86", true);                           // 槽 86 Xbox 管线翻译
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    bool view_stride64 = env_on("XBGTASIX_VIEW_STRIDE64", true);          // 视图堆使用 64 B 标题步进
+#else
+    bool view_stride64 = env_on("XBGTASIX_VIEW_STRIDE64", false);
+#endif
+    bool cbv_snapshot = env_on("XBGTASIX_CBV_SNAPSHOT", false);          // 对照用 CPU 常量快照
+    bool placed_srv = env_on("XBGTASIX_PLACED_SRV", false);              // 槽 70 原始缓冲区 SRV
     bool slot57 = env_on("XBGTASIX_SLOT57", false);                        // 设备槽 57 探针
     bool slot_fix = env_on("XBGTASIX_SLOT_FIX", false);                    // 设备槽 7/20/21/24/39
     bool strip_shader_rts0 = env_on("XBGTASIX_STRIP_SHADER_RTS0", false);  // 剥 shader 的 RTS0

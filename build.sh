@@ -254,9 +254,16 @@ echo "== d3d12_xs.dll (手写 4 + 转发)"
 # 同样查重名：forward.def 是自动生成的，手写 exports.txt 里再加同名就会出现"后写的赢"
 check_def_dups "$OUT/d3d12_xs.def"
 
-"$CXX" "${FLAGS[@]}" "${LDFLAGS_STATIC[@]}" -shared \
+d3d12_shader_flags=()
+d3d12_shader_libs=()
+if [[ -n "${XBGTASIX_SHADER_BRIDGE_LIB:-}" ]]; then
+  d3d12_shader_flags=(-DXBGTASIX_SHADER_BRIDGE)
+  d3d12_shader_libs=("$XBGTASIX_SHADER_BRIDGE_LIB" -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization)
+fi
+
+"$CXX" "${FLAGS[@]}" "${d3d12_shader_flags[@]}" "${LDFLAGS_STATIC[@]}" -shared \
     src/d3d12_xs/d3d12_xs.cpp src/trace.cpp "$OUT/d3d12_xs.def" \
-    -ldxgi -ldxguid \
+    -ldxgi -ldxguid "${d3d12_shader_libs[@]}" \
     -o "$OUT/d3d12_xs.dll" -Wl,--out-implib,"$OUT/libd3d12_xs.dll.a"
 
 D3D_N=$(count_def_exports "$OUT/d3d12_xs.def")
@@ -557,7 +564,7 @@ echo "== t40_taskqueue3.exe"
     -o "$OUT/t40_taskqueue3.exe"
 
 echo "== t41_d3d12_device_abi.exe"
-"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t41_d3d12_device_abi/main.cpp \
+"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" -Isrc tests/t41_d3d12_device_abi/main.cpp \
     -L"$OUT" -ld3d12_xs -ldxgi -ldxguid -o "$OUT/t41_d3d12_device_abi.exe"
 
 # 主机侧停顿 -> guest Sleep 的记账（需 xmem.dll 的 DllMain 装 IAT 钩子）
@@ -573,9 +580,16 @@ echo "== t53_acp_control.exe"
 "$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t53_acp_control/main.cpp \
     -L"$OUT" -lAcpHal -o "$OUT/t53_acp_control.exe"
 
+# 槽 133 的宿主前置条件（宿主 D3D12 堆导入判定）：纯 CPU/VirtualQuery，
+# 不需要 GPU、不需要游戏包 —— 所以它在任何 runner 上都该是绿的。
+echo "== t56_heap_import.exe"
+"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" tests/t56_heap_import/main.cpp src/trace.cpp \
+    -L"$OUT" -lxmem -o "$OUT/t56_heap_import.exe"
+
 echo "== t55_guest_vertices.exe"
-"$CXX" "${FLAGS[@]}" "${LDFLAGS_TESTS[@]}" -Isrc tests/t55_guest_vertices/main.cpp src/trace.cpp \
-    -ld3d12 -ldxgi -ldxguid -ld3dcompiler -o "$OUT/t55_guest_vertices.exe"
+"$CXX" "${FLAGS[@]}" "${d3d12_shader_flags[@]}" "${LDFLAGS_TESTS[@]}" -Isrc \
+    tests/t55_guest_vertices/main.cpp src/trace.cpp \
+    -ld3d12 -ldxgi -ldxguid -ld3dcompiler "${d3d12_shader_libs[@]}" -o "$OUT/t55_guest_vertices.exe"
 
 if [ -n "${OPUS_DIR:-}" ]; then
   echo "== t54_xapu_opus.exe"

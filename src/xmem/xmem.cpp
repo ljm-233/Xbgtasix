@@ -962,4 +962,164 @@ __declspec(dllexport) void* __cdecl XMemReserveDescriptorArena(size_t bytes, siz
     return p;
 }
 
+// ===========================================================================
+// 宿主 D3D12 堆导入判定 —— 槽 133（CreatePlacedResourceFromAddress）的前置条件
+//
+// Xbox 上的"用地址建资源"在桌面唯一的等价做法是
+// ID3D12Device3::OpenExistingHeapFromAddress，而它对地址有硬性要求。Linux/Wine
+// 这一侧的宿主实现（vkd3d 的 d3d12_device_OpenExistingHeapFromAddress）逐条检查：
+//   ① AllocationBase == address            （必须给分配基址，不能是区内中间地址）
+//   ② BaseAddress    == AllocationBase     （基址必须是该分配的第一个区间起点）
+//   ③ State          == MEM_COMMIT         （必须已提交）
+//   ④ 同一 AllocationBase 只有**一个** VirtualQuery 区间（保护属性未被切开）
+// 任一条不满足就返回 E_INVALIDARG —— 这正是我们槽 133 每次退化成
+// "不与标题内存共享的 committed 资源"的地方（日志里 37/37 全走这条路径）。
+//
+// 为什么判定和修复都放在 xmem 里：违反 ③④ 的区间是**我们自己造的**——24 GiB 池
+// 只保留不提交（XMemVirtualAlloc 的 MEM_RESERVE 分支），懒提交按 64 KB 页
+// 逐个 VirtualAlloc（g_reserved + VEH），描述符 arena/别名池则是占位符 + 文件映射。
+// 只有 xmem 知道某段地址为什么是现在这个样子，能不能合并、合并要不要上限。
+//
+// 判定码是跨模块契约：槽 133（src/d3d12_xs/abi/part03_queue_device.inc）和
+// tests/t56_heap_import 都按数值对齐，改这里要三处同步。
+// ===========================================================================
+namespace {
+
+constexpr int32_t kHeapOk = 0;
+constexpr int32_t kHeapUnknown = 1;            // VirtualQuery 都不认识：不是我们的地址
+constexpr int32_t kHeapNotAllocationBase = 2;  // ①：分配内的中间地址
+constexpr int32_t kHeapNotRegionStart = 3;     // ②：基址不在自己第一个区间的起点
+constexpr int32_t kHeapNotCommitted = 4;       // ③：只保留未提交
+constexpr int32_t kHeapSplitRegions = 5;       // ④：同一分配被切成多个保护区间
+constexpr int32_t kHeapSectionBacked = 6;      // MEM_MAPPED：映射视图，不是私有提交
+
+// 合并提交的默认上限：超过它宁可放弃导入（并记日志），也不把几百 MB 的
+// 只保留区域一次性提交掉——那是 2026-11 实测把页文件打满的那条路。
+constexpr size_t kHeapUnifyDefaultMax = 512ull * 1024 * 1024;
+
+struct AllocationExtent {
+    void* base = nullptr;
+    size_t size = 0;
+    uint32_t regions = 0;
+    uint32_t state = 0;
+    uint32_t protect = 0;
+    uint32_t type = 0;
+    bool mapped = false;
+    bool known = false;
+};
+
+// 从一个分配基址往后走 VirtualQuery，量出"同一分配被切成了几个保护区间"。
+AllocationExtent measure_allocation(void* allocation_base) {
+    AllocationExtent extent{};
+    MEMORY_BASIC_INFORMATION info{};
+    if (!allocation_base || !VirtualQuery(allocation_base, &info, sizeof(info))) return extent;
+    if (info.AllocationBase != allocation_base) return extent;
+    extent.known = true;
+    extent.base = info.AllocationBase;
+    extent.state = info.State;
+    extent.protect = info.Protect;
+    extent.type = info.Type;
+    extent.mapped = info.Type == MEM_MAPPED || info.Type == MEM_IMAGE;
+    auto* at = static_cast<uint8_t*>(info.BaseAddress);
+    while (VirtualQuery(at, &info, sizeof(info)) && info.AllocationBase == allocation_base) {
+        ++extent.regions;
+        extent.size += info.RegionSize;
+        if (info.Type == MEM_MAPPED || info.Type == MEM_IMAGE) extent.mapped = true;
+        at += info.RegionSize;
+    }
+    return extent;
+}
+
+// 同一判定码只叫一次 + 前若干次细节，避免每帧几十条把日志埋掉。
+void log_import_verdict(const char* what, const void* address, int32_t verdict,
+                        const AllocationExtent& extent) {
+    static std::atomic<unsigned> n{0};
+    const unsigned k = n.fetch_add(1, std::memory_order_relaxed);
+    if (k >= 12) return;
+    xbgtasix::logf("[xmem] 宿主堆导入判定 %s addr=%p → %d"
+                   "（alloc=%p 区间=%u 大小=%.2f MB state=0x%x type=0x%x）",
+                   what, address, static_cast<int>(verdict), extent.base, extent.regions,
+                   extent.size / 1048576.0, extent.state, extent.type);
+}
+
+}  // namespace
+
+__declspec(dllexport) int32_t __cdecl XMemHeapImportCheck(const void* address, uint64_t* info) {
+    MEMORY_BASIC_INFORMATION raw{};
+    int32_t verdict = kHeapUnknown;
+    AllocationExtent extent{};
+    if (address && VirtualQuery(address, &raw, sizeof(raw))) {
+        extent = measure_allocation(raw.AllocationBase);
+        if (!extent.known) {
+            verdict = kHeapUnknown;
+        } else if (raw.AllocationBase != address) {
+            verdict = kHeapNotAllocationBase;   // ①
+        } else if (raw.BaseAddress != raw.AllocationBase) {
+            verdict = kHeapNotRegionStart;      // ②
+        } else if (raw.State != MEM_COMMIT) {
+            verdict = kHeapNotCommitted;        // ③
+        } else if (extent.mapped) {
+            verdict = kHeapSectionBacked;       // 私有提交才可能被宿主当堆导入
+        } else if (extent.regions != 1) {
+            verdict = kHeapSplitRegions;        // ④
+        } else {
+            verdict = kHeapOk;
+        }
+    }
+    if (info) {
+        info[0] = reinterpret_cast<uint64_t>(extent.base);
+        info[1] = extent.size;
+        info[2] = extent.regions;
+        info[3] = raw.State;
+        info[4] = raw.Protect;
+        info[5] = raw.Type;
+        info[6] = extent.mapped ? 1 : 0;
+        info[7] = static_cast<uint64_t>(verdict);
+    }
+    return verdict;
+}
+
+// 把"我们自己切开的"分配重新合并成一个整段已提交区间，使 ③④ 重新成立。
+// 只做能证明安全的事：必须是分配基址、必须不是映射视图、总大小不超过上限。
+// 内容不动（VirtualAlloc 的 MEM_COMMIT 只改提交/保护状态，不清页）。
+__declspec(dllexport) int32_t __cdecl XMemHeapUnifyCommit(void* address, size_t max_bytes) {
+    if (!address) return 0;
+    const AllocationExtent before = measure_allocation(address);
+    if (!before.known || before.base != address) {
+        log_import_verdict("UnifyCommit 不是分配基址", address, kHeapNotAllocationBase, before);
+        return 0;
+    }
+    if (before.mapped) {
+        log_import_verdict("UnifyCommit 是映射视图", address, kHeapSectionBacked, before);
+        return 0;
+    }
+    if (before.state == MEM_COMMIT && before.regions == 1) return 1;   // 本来就满足
+    const size_t limit = max_bytes ? max_bytes : kHeapUnifyDefaultMax;
+    if (before.size > limit) {
+        static std::atomic<unsigned> big{0};
+        if (big.fetch_add(1, std::memory_order_relaxed) < 8) {
+            xbgtasix::logf("[xmem] UnifyCommit 放弃 %p：分配 %.2f MB 超过上限 %.2f MB"
+                           "（XBGTASIX_HEAP_UNIFY_MB）",
+                           address, before.size / 1048576.0, limit / 1048576.0);
+        }
+        return 0;
+    }
+    if (before.state != MEM_RESERVE && before.state != MEM_COMMIT) {
+        log_import_verdict("UnifyCommit 状态不可提交", address, kHeapNotCommitted, before);
+        return 0;
+    }
+    if (VirtualAlloc(address, before.size, MEM_COMMIT, PAGE_READWRITE) != address) {
+        log_import_verdict("UnifyCommit 合并提交失败", address, kHeapNotCommitted, before);
+        return 0;
+    }
+    const AllocationExtent after = measure_allocation(address);
+    if (!after.known || after.state != MEM_COMMIT || after.regions != 1) {
+        log_import_verdict("UnifyCommit 合并后仍不满足", address, kHeapSplitRegions, after);
+        return 0;
+    }
+    xbgtasix::logf("[xmem] UnifyCommit 合并 %p：%.2f MB，%u 个区间 → 1 个整段提交区间",
+                   address, after.size / 1048576.0, before.regions);
+    return 1;
+}
+
 }  // extern "C"

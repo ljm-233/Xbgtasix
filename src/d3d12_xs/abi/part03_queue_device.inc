@@ -77,7 +77,45 @@ inline void WINAPI queue_execute(CommandQueueProxy* self, UINT count,
     }
     for (UINT i = 0; i < count; ++i) native_lists[i] = unwrap_command_list(lists[i]);
     xbgtasix::logf("[d3d12_xs] Xbox command queue ExecuteCommandLists count=%u", count);
+    if (diag::dred_enabled()) {
+        static std::atomic<unsigned> submissions{0};
+        const unsigned serial = submissions.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (serial <= 192) {
+            for (UINT i = 0; i < count; ++i) {
+                xbgtasix::logf("[d3d12_xs] DRED submit=%u queue=%p list=%p", serial,
+                               static_cast<void*>(self->pc), static_cast<void*>(native_lists[i]));
+            }
+        }
+    }
     self->pc->ExecuteCommandLists(count, native_lists);
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    if (diag::readback_enabled() && self->pc->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        const auto sample_for = [](ID3D12CommandList* list) -> ListRenderSample* {
+            if (!is_command_list_proxy(list)) return nullptr;
+            auto* sample = reinterpret_cast<CommandListProxy*>(list)->render_sample.get();
+            return sample && !sample->reported ? sample : nullptr;
+        };
+        if (count && std::any_of(lists, lists + count, sample_for)) {
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+            if (SUCCEEDED(self->pc->GetDevice(IID_PPV_ARGS(&device))) &&
+                SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+                SUCCEEDED(self->pc->Signal(fence.Get(), 1)) &&
+                SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)) && fence->GetCompletedValue() == 1) {
+                for (UINT i = 0; i < count; ++i) {
+                    if (auto* sample = sample_for(lists[i])) {
+                        sample->stats.report(sample->target.source_slot, sample->serial, sample->topology);
+                        if (sample->pixels_recorded) {
+                            sample->pixels.report(sample->target.source_slot == 133 ? "slot133 draw" : "slot127 draw",
+                                                  sample->serial);
+                        }
+                        sample->reported = true;
+                    }
+                }
+            }
+        }
+    }
+#endif
 }
 
 inline HRESULT WINAPI queue_signal_x(CommandQueueProxy* self, ID3D12Fence* fence, UINT64 value) {
@@ -199,6 +237,7 @@ inline HRESULT WINAPI queue_present_x(CommandQueueProxy* self, UINT plane_count,
         }
     }
     const HRESULT hr = present_one_plane<N == 32>(self, plane_count, planes, params);
+    diag::report_device_loss(self->pc, hr);
     static std::atomic<unsigned> calls{0};
     const unsigned call = calls.fetch_add(1, std::memory_order_relaxed);
     if (call < 8 || hr != S_OK)
@@ -255,6 +294,22 @@ inline HRESULT WINAPI queue_copy_page_mappings(CommandQueueProxy* self, UINT cou
     return hr;
 }
 
+inline HRESULT WINAPI queue_timestamp_frequency_x(CommandQueueProxy* self, UINT64* frequency) {
+    if (!frequency) return E_POINTER;
+    return self->pc->GetTimestampFrequency(frequency);
+}
+
+inline HRESULT WINAPI queue_clock_calibration_x(CommandQueueProxy* self, UINT64* gpu, UINT64* cpu) {
+    if (!gpu || !cpu) return E_POINTER;
+    return self->pc->GetClockCalibration(gpu, cpu);
+}
+
+inline D3D12_COMMAND_QUEUE_DESC* WINAPI queue_get_desc_x(CommandQueueProxy* self,
+                                                          D3D12_COMMAND_QUEUE_DESC* out) {
+    *out = self->pc->GetDesc();
+    return out;
+}
+
 inline Slot command_queue_slot(std::size_t n) {
     if (n == 0) return reinterpret_cast<Slot>(&queue_query_interface);
     if (n == 1) return reinterpret_cast<Slot>(&queue_add_ref);
@@ -264,6 +319,11 @@ inline Slot command_queue_slot(std::size_t n) {
     // timestamp frequency through its second argument, which here is a fence.
     if (n == 14 || n == 16) return reinterpret_cast<Slot>(&queue_signal_x);
     if (n == 15 || n == 17) return reinterpret_cast<Slot>(&queue_wait_x);
+    // Xbox moves the timestamp methods and GetDesc by two slots. The
+    // desktop GetDesc writes 16 bytes, while Xbox slot 18 expects only UINT64.
+    if (n == 18) return reinterpret_cast<Slot>(&queue_timestamp_frequency_x);
+    if (n == 19) return reinterpret_cast<Slot>(&queue_clock_calibration_x);
+    if (n == 20) return reinterpret_cast<Slot>(&queue_get_desc_x);
     if (n == 30) return reinterpret_cast<Slot>(&queue_present_x<30>);
     if (n == 31) return reinterpret_cast<Slot>(&queue_copy_page_mappings);
     if (n == 32) return reinterpret_cast<Slot>(&queue_present_x<32>);
@@ -287,6 +347,7 @@ inline const std::array<Slot, kCommandQueueSlots>& command_queue_vtable() {
 
 inline void* wrap_command_queue(ID3D12CommandQueue* owned_pc_ref) {
     auto* proxy = new (std::nothrow) CommandQueueProxy{command_queue_vtable().data(), owned_pc_ref};
+    if (proxy) diag::label_gpu_object(owned_pc_ref, L"game queue");
     if (!proxy) owned_pc_ref->Release();
     return proxy;
 }
@@ -498,19 +559,128 @@ inline void log_view_handle(const char* what, D3D12_CPU_DESCRIPTOR_HANDLE given,
     }
 }
 
+inline HRESULT WINAPI create_pipeline_stream_x(DeviceProxy* self,
+    const D3D12_PIPELINE_STATE_STREAM_DESC* desc, const GUID* iid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    if (!iid) return E_INVALIDARG;
+    if (cfg::get().pso86) {
+        const auto readable = [](const void* ptr, SIZE_T length) {
+            return ptr && host_readable_span(reinterpret_cast<UINT64>(ptr), length, nullptr) == length;
+        };
+        try {
+            return detail::create_stream_pipeline(static_cast<ID3D12Device*>(self->pc),
+                                                  self->stream_roots, desc, *iid, out, readable);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    }
+#else
+    (void)self;
+    (void)desc;
+    (void)iid;
+#endif
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) xbgtasix::logf("[d3d12_xs] slot 86 shader translation is unavailable");
+    return E_NOTIMPL;
+}
+
 inline void WINAPI create_cbv(DeviceProxy* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* d,
                               D3D12_CPU_DESCRIPTOR_HANDLE h) {
     auto* pc = static_cast<ID3D12Device*>(self->pc);
     const auto mapped = translate_cpu(h);
+    if (!mapped.ptr) return;
     log_view_handle("CBV", h, mapped);
-    pc->CreateConstantBufferView(d, mapped);
+    if (!d || !d->BufferLocation || !d->SizeInBytes) {
+        pc->CreateConstantBufferView(nullptr, mapped);
+        return;
+    }
+
+    constexpr UINT alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+    constexpr UINT max_bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
+    if (cfg::get().cbv_snapshot && d->SizeInBytes <= max_bytes && d->BufferLocation % alignment != 0) {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC snapshot{};
+        if (SUCCEEDED(self->constant_snapshots.copy(pc, d->BufferLocation, d->SizeInBytes, snapshot))) {
+            pc->CreateConstantBufferView(&snapshot, mapped);
+            return;
+        }
+    }
+    if (d->SizeInBytes > max_bytes || d->BufferLocation % alignment != 0) {
+        xbgtasix::logf("[d3d12_xs] Invalid Xbox CBV address or size: gpu=0x%llx bytes=%u",
+                       static_cast<unsigned long long>(d->BufferLocation), d->SizeInBytes);
+        pc->CreateConstantBufferView(nullptr, mapped);
+        return;
+    }
+
+    auto desc = *d;
+    desc.SizeInBytes = (desc.SizeInBytes + alignment - 1) & ~(alignment - 1);
+    HRESULT hr = self->guest_buffers.translate_read(pc, desc.BufferLocation, desc.SizeInBytes);
+    if (hr == S_FALSE && desc.SizeInBytes != d->SizeInBytes) {
+        // Xbox may describe a sub-256-byte constant buffer in committed title memory
+        // before exposing that allocation through a resource object.
+        hr = self->guest_buffers.translate_committed_read(pc, desc.BufferLocation, desc.SizeInBytes);
+    }
+    if (FAILED(hr)) {
+        xbgtasix::logf("[d3d12_xs] Xbox CBV backing unavailable: gpu=0x%llx bytes=%u hr=0x%08lx",
+                       static_cast<unsigned long long>(d->BufferLocation), d->SizeInBytes,
+                       static_cast<unsigned long>(hr));
+        pc->CreateConstantBufferView(nullptr, mapped);
+        return;
+    }
+    pc->CreateConstantBufferView(&desc, mapped);
 }
 inline void WINAPI create_srv(DeviceProxy* self, ID3D12Resource* r,
                               const D3D12_SHADER_RESOURCE_VIEW_DESC* d,
                               D3D12_CPU_DESCRIPTOR_HANDLE h) {
     const auto mapped = translate_cpu(h);
+    if (!mapped.ptr) return;
     log_view_handle("SRV", h, mapped);
     static_cast<ID3D12Device*>(self->pc)->CreateShaderResourceView(r, d, mapped);
+}
+
+inline void WINAPI create_placed_raw_srv_x(DeviceProxy* self, const void* resource_desc,
+                                          const void* view_desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    constexpr SIZE_T resource_bytes = 14 * sizeof(UINT);
+    constexpr SIZE_T base_offset = 40;
+    static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) == base_offset);
+    if (host_readable_span(reinterpret_cast<UINT64>(resource_desc), resource_bytes, nullptr) < resource_bytes ||
+        host_readable_span(reinterpret_cast<UINT64>(view_desc), base_offset + sizeof(UINT64), nullptr) <
+            base_offset + sizeof(UINT64)) return;
+    UINT dimension = 0;
+    UINT64 guest = 0;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    std::memcpy(&dimension, resource_desc, sizeof(dimension));
+    std::memcpy(&view, view_desc, sizeof(view));
+    std::memcpy(&guest, static_cast<const std::byte*>(view_desc) + base_offset, sizeof(guest));
+    if (dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+        view.Format != DXGI_FORMAT_R32_TYPELESS || view.Buffer.Flags != D3D12_BUFFER_SRV_FLAG_RAW ||
+        view.Buffer.StructureByteStride || !view.Buffer.NumElements || !guest ||
+        view.Buffer.FirstElement > (UINT64_MAX - guest) / sizeof(UINT)) return;
+    guest += view.Buffer.FirstElement * sizeof(UINT);
+    const UINT64 bytes = static_cast<UINT64>(view.Buffer.NumElements) * sizeof(UINT);
+    auto* pc = static_cast<ID3D12Device*>(self->pc);
+    GuestBufferAliases::View alias;
+    HRESULT hr = self->guest_buffers.translate_read(pc, guest, bytes, &alias);
+    if (hr == S_FALSE) hr = self->guest_buffers.translate_committed_read(pc, guest, bytes, &alias);
+    if (hr != S_OK || alias.offset % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT) {
+        static std::atomic<unsigned> warnings{0};
+        if (warnings.fetch_add(1) < 12)
+            xbgtasix::logf("[d3d12_xs] slot 70 raw SRV unavailable bytes=%llu hr=0x%08lx",
+                           static_cast<unsigned long long>(bytes), static_cast<ULONG>(hr));
+        return;
+    }
+    view.Buffer.FirstElement = alias.offset / sizeof(UINT);
+    try {
+        if (self->placed_views.record(pc, alias.resource.Get(), view, dest)) {
+            static std::atomic<unsigned> seen{0};
+            if (seen.fetch_add(1) < 12)
+                xbgtasix::logf("[d3d12_xs] slot 70 recorded raw SRV elements=%u guest descriptor=%p",
+                               view.Buffer.NumElements, reinterpret_cast<void*>(dest.ptr));
+        }
+    } catch (const std::bad_alloc&) {
+        xbgtasix::logf("[d3d12_xs] slot 70 cannot record raw SRV: out of memory");
+    }
 }
 inline void WINAPI create_uav(DeviceProxy* self, ID3D12Resource* r,
                               const D3D12_UNORDERED_ACCESS_VIEW_DESC* d,
@@ -541,6 +711,7 @@ inline void WINAPI copy_descriptors_simple_x(DeviceProxy* self, UINT count,
     // 桌面签名是 CopyDescriptorsSimple(count, dst, src, type)。
     const auto d = translate_cpu(dst);
     const auto s = translate_cpu(src);
+    if (!d.ptr || !s.ptr || !count) return;
     static int seen = 0;
     if (seen++ < 8) {
         xbgtasix::logf("[d3d12_xs] 槽24 CopyDescriptorsSimple count=%u dst=%p->%p src=%p->%p type=%u",
@@ -549,6 +720,32 @@ inline void WINAPI copy_descriptors_simple_x(DeviceProxy* self, UINT count,
     }
     static_cast<ID3D12Device*>(self->pc)->CopyDescriptorsSimple(
         count, d, s, static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap_type));
+}
+
+inline void WINAPI copy_descriptor_ranges_x(DeviceProxy* self,
+    UINT dst_count, const D3D12_CPU_DESCRIPTOR_HANDLE* dst, const UINT* dst_sizes,
+    UINT src_count, const D3D12_CPU_DESCRIPTOR_HANDLE* src, const UINT* src_sizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    if (!dst_count || !src_count || !dst || !src) return;
+    try {
+        std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> destinations, sources;
+        destinations.reserve(dst_count);
+        sources.reserve(src_count);
+        for (UINT i = 0; i < dst_count; ++i) {
+            const auto mapped = translate_cpu(dst[i]);
+            if (!mapped.ptr && (!dst_sizes || dst_sizes[i])) return;
+            destinations.push_back(mapped);
+        }
+        for (UINT i = 0; i < src_count; ++i) {
+            const auto mapped = translate_cpu(src[i]);
+            if (!mapped.ptr && (!src_sizes || src_sizes[i])) return;
+            sources.push_back(mapped);
+        }
+        static_cast<ID3D12Device*>(self->pc)->CopyDescriptors(
+            dst_count, destinations.data(), dst_sizes, src_count, sources.data(), src_sizes, type);
+    } catch (const std::bad_alloc&) {
+        xbgtasix::logf("[d3d12_xs] Xbox CopyDescriptors: out of memory");
+    }
 }
 
 inline HRESULT WINAPI create_query_heap_x(DeviceProxy* self, const D3D12_QUERY_HEAP_DESC* desc,
@@ -573,8 +770,16 @@ inline void WINAPI create_rtv(DeviceProxy* self, ID3D12Resource* r,
                               const D3D12_RENDER_TARGET_VIEW_DESC* d,
                               D3D12_CPU_DESCRIPTOR_HANDLE h) {
     const auto mapped = translate_cpu(h);
+    if (!mapped.ptr) return;
     log_view_handle("RTV", h, mapped);
     static_cast<ID3D12Device*>(self->pc)->CreateRenderTargetView(r, d, mapped);
+    if (diag::readback_enabled()) {
+        try {
+            self->sample_targets.set(mapped, r);
+        } catch (const std::bad_alloc&) {
+            xbgtasix::logf("[d3d12_xs] cannot track RTV for readback: out of memory");
+        }
+    }
 }
 inline void WINAPI create_dsv(DeviceProxy* self, ID3D12Resource* r,
                               const D3D12_DEPTH_STENCIL_VIEW_DESC* d,
@@ -636,6 +841,65 @@ inline HRESULT WINAPI create_uav_x(DeviceProxy* self, ID3D12Resource* resource,
 //   1) `OpenExistingHeapFromAddress(基址)` → 在它上面 CreatePlacedResource(offset=0)：
 //      资源与游戏那片内存**真正共享**，语义最接近主机
 //   2) 退化为 committed buffer（只验证对象 ABI，数据不共享，会记一条警告）
+//
+// 1) 有宿主前置条件：宿主 D3D12 只接受"单一、整段已提交、私有的分配基址"，
+// 而我们的 xmem 会自己把分配切成多个区间（只保留不提交 + 按页懒提交）。判定和
+// 合并提交都在 xmem 里（XMemHeapImportCheck / XMemHeapUnifyCommit），理由与
+// 判定码见 src/xmem/xmem.cpp 的"宿主 D3D12 堆导入判定"一节。
+namespace {
+
+// 判定码（与 src/xmem/xmem.cpp 的 kHeap* 常量逐值对齐）。
+constexpr int kHeapOk = 0;
+constexpr int kHeapSplitRegions = 5;
+
+inline size_t heap_unify_limit() {
+    static const size_t limit = [] {
+        char b[24] = {0};
+        long long mb = GetEnvironmentVariableA("XBGTASIX_HEAP_UNIFY_MB", b, sizeof(b))
+                           ? std::strtoll(b, nullptr, 10)
+                           : 512;
+        if (mb < 0) mb = 0;
+        if (mb > 8192) mb = 8192;
+        return static_cast<size_t>(mb) * 1024 * 1024;
+    }();
+    return limit;
+}
+
+// 能否把这段标题内存交给宿主当"已存在的堆"打开。true = 可以试。
+// 不能试时把判定码和量到的数字打进日志：37/37 退化到底是哪一条不满足，看这条。
+inline bool heap_import_ready(void* address) {
+    using Check = int32_t(__cdecl*)(const void*, uint64_t*);
+    using Unify = int32_t(__cdecl*)(void*, size_t);
+    const auto xmem = GetModuleHandleW(L"xmem.dll");
+    const auto check = xmem ? reinterpret_cast<Check>(GetProcAddress(xmem, "XMemHeapImportCheck"))
+                            : nullptr;
+    if (!check) return true;   // 老 xmem 没有判定器：保持原行为（盲试）
+
+    uint64_t info[8] = {};
+    int32_t verdict = check(address, info);
+    const size_t limit = heap_unify_limit();
+    if (verdict == kHeapSplitRegions && limit) {
+        const auto unify = reinterpret_cast<Unify>(GetProcAddress(xmem, "XMemHeapUnifyCommit"));
+        if (unify && info[1] <= limit && unify(address, limit)) verdict = check(address, info);
+    }
+    if (verdict == kHeapOk) return true;
+
+    static std::atomic<unsigned> skipped{0};
+    if (skipped.fetch_add(1, std::memory_order_relaxed) < 12) {
+        xbgtasix::logf("[d3d12_xs] 槽133 宿主堆导入判定=%d addr=%p alloc=%p 区间=%llu 大小=%.2f MB "
+                       "state=0x%llx type=0x%llx → 跳过 OpenExistingHeapFromAddress",
+                       static_cast<int>(verdict), address,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(info[0])),
+                       static_cast<unsigned long long>(info[2]),
+                       static_cast<double>(info[1]) / 1048576.0,
+                       static_cast<unsigned long long>(info[3]),
+                       static_cast<unsigned long long>(info[5]));
+    }
+    return false;
+}
+
+}  // namespace
+
 inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* base_addr,
                                                      const D3D12_RESOURCE_DESC* desc, UINT a4,
                                                      UINT a5, REFIID riid, void** out) {
@@ -675,29 +939,64 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
     if (pc_desc.Width == 0) pc_desc.Width = 1;
     if (pc_desc.Height == 0) pc_desc.Height = 1;
 
-    const auto register_buffer = [&] {
-        if (pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !*out) return;
-        PresentCom<ID3D12Resource> buffer;
-        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(buffer.out()))))
-            self->guest_buffers.add(buffer.get(), base_addr, pc_desc.Width);
+    const auto register_resource = [&] {
+        const bool is_buffer = pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        if (!*out || (!is_buffer && !diag::readback_enabled())) return;
+        PresentCom<ID3D12Resource> resource;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(resource.out())))) {
+            if (is_buffer) self->guest_buffers.add(resource.get(), base_addr, pc_desc.Width);
+            else diag::tag_render_target(resource.get(), pc_desc, 133);
+        }
     };
 
     // 1) 首选：把这片内存当成"已存在的堆"，在上面放资源（真正共享数据）
+    void* allocation_base = base_addr;
+    UINT64 allocation_offset = 0;
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(base_addr, &memory, sizeof(memory)) && memory.State == MEM_COMMIT) {
+        if (pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            allocation_base = memory.AllocationBase;
+            allocation_offset = reinterpret_cast<UINT64>(base_addr) - reinterpret_cast<UINT64>(allocation_base);
+        } else if (base_addr != memory.AllocationBase) {
+            // An interior title texture has its own Xbox layout within that
+            // allocation. It cannot be imported as a native optimal texture.
+            allocation_base = nullptr;
+        }
+    }
     ID3D12Device3* dev3 = nullptr;
-    if (SUCCEEDED(pc->QueryInterface(IID_PPV_ARGS(&dev3))) && dev3) {
+    // 宿主前置条件不成立就不要盲试：那 37 次 E_INVALIDARG 都在这里，且每试一次
+    // 都要白白打开/关闭一个设备接口。判定器把原因打出来（见 heap_import_ready）。
+    bool import_blocked = false;
+    if (allocation_base && !heap_import_ready(allocation_base)) {
+        allocation_base = nullptr;
+        import_blocked = true;
+    }
+    if (allocation_base && SUCCEEDED(pc->QueryInterface(IID_PPV_ARGS(&dev3))) && dev3) {
         ID3D12Heap* heap = nullptr;
-        const HRESULT hr_heap = dev3->OpenExistingHeapFromAddress(base_addr, IID_PPV_ARGS(&heap));
+        const HRESULT hr_heap = dev3->OpenExistingHeapFromAddress(allocation_base, IID_PPV_ARGS(&heap));
         if (SUCCEEDED(hr_heap) && heap) {
+            auto placed_desc = pc_desc;
+            const auto imported = heap->GetDesc();
+            const bool buffer = placed_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+            if (buffer) {
+                auto flags = static_cast<UINT>(placed_desc.Flags) & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+                if (imported.Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)
+                    flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+                placed_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(flags);
+            }
+            const bool fits = !buffer || (allocation_offset <= imported.SizeInBytes &&
+                placed_desc.Width <= imported.SizeInBytes - allocation_offset);
             const HRESULT hr = catch_deep("槽133 CreatePlacedResource", [&] {
-                return pc->CreatePlacedResource(heap, 0, &pc_desc, D3D12_RESOURCE_STATE_COMMON,
-                                                nullptr, riid, out);
+                if (!fits) return E_INVALIDARG;
+                return pc->CreatePlacedResource(heap, allocation_offset, &placed_desc,
+                                                D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
             });
             heap->Release();
             xbgtasix::logf("[d3d12_xs] 槽133 -> placed resource hr=0x%08lx out=%p（与标题内存共享）",
                            static_cast<unsigned long>(hr), out ? *out : nullptr);
             // 注意：dev3 只在函数末尾释放一次。这里若再 Release 会二次释放（GPT 指出的 bug）。
             if (SUCCEEDED(hr)) {
-                register_buffer();
+                register_resource();
                 dev3->Release();
                 return hr;
             }
@@ -719,7 +1018,7 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
                                        static_cast<unsigned long>(hr), static_cast<void*>(fallback));
                     }
                     *out = fallback;
-                    register_buffer();
+                    register_resource();
                     dev3->Release();
                     return S_OK;
                 }
@@ -746,10 +1045,11 @@ inline HRESULT WINAPI create_resource_from_address_x(DeviceProxy* self, void* ba
         return pc->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &buffer_desc,
                                            D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
     });
-    if (SUCCEEDED(hr)) register_buffer();
+    if (SUCCEEDED(hr)) register_resource();
     xbgtasix::logf("[d3d12_xs] 槽133 -> committed 降级 hr=0x%08lx out=%p"
-                   "（**数据不与标题内存共享**，仅验证对象 ABI）",
-                   static_cast<unsigned long>(hr), out ? *out : nullptr);
+                   "（**数据不与标题内存共享**，仅验证对象 ABI；宿主堆导入%s）",
+                   static_cast<unsigned long>(hr), out ? *out : nullptr,
+                   import_blocked ? "前置条件不成立，未尝试" : "尝试失败");
     return hr;
 }
 
@@ -883,6 +1183,13 @@ inline HRESULT WINAPI create_committed_resource3_x(
                        static_cast<unsigned long>(hr));
     }
     dev8->Release();
+    if (SUCCEEDED(hr) && *out && (diag::readback_enabled() || diag::dred_enabled())) {
+        PresentCom<ID3D12Resource> resource;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(resource.out())))) {
+            diag::tag_render_target(resource.get(), resource.get()->GetDesc(), 127);
+            diag::label_gpu_object(resource.get(), L"slot 127 present source");
+        }
+    }
     if (out && *out) log_object_vt("  ↳ 槽127 资源", *out);
     xbgtasix::logf("[d3d12_xs] 槽127 -> hr=0x%08lx out=%p",
                    static_cast<unsigned long>(hr), out ? *out : nullptr);
@@ -1010,6 +1317,7 @@ inline D3D12_RESOURCE_ALLOCATION_INFO* WINAPI get_allocation_info_x(
 // 标题自己的描述符 arena 是按 64 B/条目记账的（802816 项 x 64），所以按 0x40 返回。
 inline UINT WINAPI get_descriptor_increment_x(DeviceProxy* self, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     constexpr UINT kHostIncrement = 0x40;
+    if (cfg::get().view_stride64) return guest_descriptor_increment(static_cast<ID3D12Device*>(self->pc), type);
     const UINT pc_value = static_cast<ID3D12Device*>(self->pc)->GetDescriptorHandleIncrementSize(type);
     // 实验开关（默认关）：0x40 这个值当初是为了让"标题按 64 B/条目记账"的 arena 对上，
     // 但它被**无条件**用于所有堆类型。实测 slot 70 的目标句柄里两个描述符索引相隔 0x20，
@@ -1506,6 +1814,8 @@ inline void* wrap_host_object(IUnknown* pc, const char* kind) {
 
 inline ID3D12CommandAllocator* unwrap_list_allocator(ID3D12CommandAllocator* allocator) {
     if (!allocator) return nullptr;
+    auto* native = unwrap_command_allocator(allocator);
+    if (native != allocator) return native;
     void** vtable = nullptr;
     std::memcpy(&vtable, allocator, sizeof(vtable));
     if (vtable != obj_vtable("CommandAllocator", 0)) return allocator;
@@ -1715,18 +2025,21 @@ inline HRESULT WINAPI slot132_ok(DeviceProxy* self, UINT64 a = 0, UINT64 b = 0, 
     return S_OK;
 }
 
-// 桌面槽 5 = CreateCommandAllocator、槽 24 = CreateHeap：两者都把裸桌面对象交给游戏。
-// 桌面这两个接口都只有 9 项 vtable，游戏按主机布局访问槽 9 会读到 0（"执行地址 0"）。
-// 所以创建后统一包一层主机代理。
 inline HRESULT WINAPI create_command_allocator_x(DeviceProxy* self, D3D12_COMMAND_LIST_TYPE type,
                                                  const GUID* riid, void** ppv) {
-    ID3D12CommandAllocator* alloc = nullptr;
-    const HRESULT hr = static_cast<ID3D12Device*>(self->pc)->CreateCommandAllocator(
-        type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&alloc));
-    if (FAILED(hr) || !alloc) return hr;
-    *ppv = wrap_host_object(alloc, "CommandAllocator");
-    alloc->Release();
-    xbgtasix::logf("[d3d12_xs] 槽5 CreateCommandAllocator type=%d -> 主机代理 %p", static_cast<int>(type), *ppv);
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid) return E_POINTER;
+    if (!CommandAllocatorProxy::supports(*riid)) return E_NOINTERFACE;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> native;
+    const HRESULT hr = static_cast<ID3D12Device*>(self->pc)->CreateCommandAllocator(type, IID_PPV_ARGS(&native));
+    if (FAILED(hr)) return hr;
+    auto* owner = reinterpret_cast<IUnknown*>(self);
+    auto* proxy = new (std::nothrow) CommandAllocatorProxy{&kCommandAllocatorVtable, native.Get(), owner};
+    if (!proxy) return E_OUTOFMEMORY;
+    native.Detach();
+    add_ref(self);
+    *ppv = proxy;
     return S_OK;
 }
 

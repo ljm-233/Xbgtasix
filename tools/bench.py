@@ -1065,15 +1065,57 @@ def _cleanup(prefix: Path, proton_dir: Path, kill_all: bool, out_lines: list):
     return bool(scoped or everyone), scoped + everyone
 
 
-def _copy_shims(dll_dir: Path, pkg: Path, out_lines: list):
-    for s in SHIMS:
-        src = dll_dir / f"{s}.dll"
-        dst = pkg / f"{s}.dll"
-        orig = pkg / f"{s}.dll.orig"
-        if dst.exists() and not orig.exists():
-            shutil.copy2(dst, orig)
-        shutil.copy2(src, dst)
-        out_lines.append(f"copied {s}.dll")
+DEPLOY_SH = ROOT / "tools" / "dll_deploy.sh"
+
+
+def _rel(path: Path) -> str:
+    """仓库内的路径打成相对路径；被指到别处（测试/自定义目录）时原样返回。"""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
+class DeployError(RuntimeError):
+    """部署/还原失败：包没被改坏，但这一轮基准不该继续。"""
+
+
+def _dd(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(DEPLOY_SH), *args], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=300)
+
+
+def _relay(cp: subprocess.CompletedProcess) -> None:
+    for line in (cp.stdout + cp.stderr).splitlines():
+        if line.strip():
+            emit(f"   {line}")
+
+
+def deploy_begin(pkg: Path, dll_dir: Path, *, dry_run: bool = False, force: bool = False) -> None:
+    """会话开始部署一次（整段基准共用），而不是每跑一次。
+
+    为什么不能每跑都部署再还原：每跑结束时的 dlls.staged / staged_ok 是"包里那份等于
+    build"的证据，跑完就还原会把它永久判成 false。恢复依赖同一套状态机
+    （tools/dll_deploy.sh），bench 自己不另写一份备份逻辑。
+    """
+    if dry_run:
+        emit("dry-run: 未部署 shim（原包不动）")
+        return
+    args = ["deploy", "--package", str(pkg), "--dll-dir", str(dll_dir),
+            "--owner-pid", str(os.getpid())]
+    if force:
+        args.append("--force")
+    cp = _dd(*args)
+    _relay(cp)
+    if cp.returncode != 0:
+        raise DeployError(f"部署失败（rc={cp.returncode}）：包没动，见上面输出")
+
+
+def deploy_end(pkg: Path) -> int:
+    """会话结束还原一次。返回 0 = 已还原；非 0 = 备份与状态保留，需人工处理。"""
+    cp = _dd("restore", "--package", str(pkg), "--owner-pid", str(os.getpid()))
+    _relay(cp)
+    return cp.returncode
 
 
 def _truncate_log(log: Path) -> dict:
@@ -1234,166 +1276,181 @@ def cmd_run(args) -> int:
     plan = args.runs
     summary_rows = []
     with RunLock():
-        emit(f"== 锁定 {LOCK_FILE.relative_to(ROOT)}（串行化：第二跑会等）")
-        for i in range(1, plan + 1):
-            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            run_id = f"{stamp}-{args.tag}-{args.cache}-r{i}"
-            run_dir = RUNS_DIR / run_id
-            run_dir.mkdir(parents=True, exist_ok=False)
-            out_lines: list[str] = []
-            emit(f"== [{i}/{plan}] {run_id}")
+        emit(f"== 锁定 {_rel(LOCK_FILE)}（串行化：第二跑会等）")
+        # 部署只在会话开始时做一次；跑完统一还原（--no-copy 表示"用包里现有的"，不部署）
+        deployed = not args.no_copy
+        restore_rc = 0
+        try:
+            if deployed:
+                deploy_begin(pkg, dll_dir, dry_run=args.dry_run, force=args.force_run)
+            for i in range(1, plan + 1):
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                run_id = f"{stamp}-{args.tag}-{args.cache}-r{i}"
+                run_dir = RUNS_DIR / run_id
+                run_dir.mkdir(parents=True, exist_ok=False)
+                out_lines: list[str] = []
+                emit(f"== [{i}/{plan}] {run_id}")
 
-            env = collect_env(pkg, dll_dir, proton_dir, prefix, vkd3d_cache, args.cache)
-            env["wine"]["winedllpath"] = wine_env["WINEDLLPATH"]
-            env["env"] = dict(sorted(wine_env.items()))     # 真正传下去的那一份
-            env["run"] = {"run_id": run_id, "index": i, "tag": args.tag,
-                          "cache": args.cache, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                                             time.gmtime()),
-                          "watchdog": "", "wall_s": 0, "rc": None,
-                          "cmd_file": "cmd.sh"}
-            _write_cmd_sh(run_dir / "cmd.sh", argv, wine_env, pkg)
+                env = collect_env(pkg, dll_dir, proton_dir, prefix, vkd3d_cache, args.cache)
+                env["wine"]["winedllpath"] = wine_env["WINEDLLPATH"]
+                env["env"] = dict(sorted(wine_env.items()))     # 真正传下去的那一份
+                env["run"] = {"run_id": run_id, "index": i, "tag": args.tag,
+                              "cache": args.cache, "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                                 time.gmtime()),
+                              "watchdog": "", "wall_s": 0, "rc": None,
+                              "cmd_file": "cmd.sh"}
+                _write_cmd_sh(run_dir / "cmd.sh", argv, wine_env, pkg)
 
-            if not args.no_copy and not args.dry_run:
-                _copy_shims(dll_dir, pkg, out_lines)
-            elif args.dry_run:
-                out_lines.append("dry-run: 未复制 shim（原包不动）")
-            env["dlls"] = _dlls_info(dll_dir, pkg)
-            env["package"].update(_package_sizes(pkg))   # 放完 shim 后再量，两跑才一致
-            env["staged_ok"] = not env["dlls"]["staged_mismatch"]
+                if args.dry_run:
+                    out_lines.append("dry-run: 未复制 shim（原包不动）")
+                env["dlls"] = _dlls_info(dll_dir, pkg)
+                env["package"].update(_package_sizes(pkg))   # 放完 shim 后再量，两跑才一致
+                env["staged_ok"] = not env["dlls"]["staged_mismatch"]
 
-            # dry-run 不许有副作用：不截断日志、不清缓存、不动原包（否则"只看一眼"
-            # 就会毁掉上一跑的证据 —— 这个坑我自己踩过一次）
-            if args.dry_run:
-                if log_path.exists():
-                    st = log_path.stat()
-                    log_info = {"path": str(log_path), "inode": st.st_ino, "size": st.st_size,
-                                "mtime": round(st.st_mtime, 3), "b0": st.st_size,
-                                "b1": None, "note": "dry-run 未截断"}
+                # dry-run 不许有副作用：不截断日志、不清缓存、不动原包（否则"只看一眼"
+                # 就会毁掉上一跑的证据 —— 这个坑我自己踩过一次）
+                if args.dry_run:
+                    if log_path.exists():
+                        st = log_path.stat()
+                        log_info = {"path": str(log_path), "inode": st.st_ino, "size": st.st_size,
+                                    "mtime": round(st.st_mtime, 3), "b0": st.st_size,
+                                    "b1": None, "note": "dry-run 未截断"}
+                    else:
+                        log_info = {"path": str(log_path), "inode": None, "size": 0, "mtime": None,
+                                    "b0": 0, "b1": None, "note": "dry-run 未截断"}
                 else:
-                    log_info = {"path": str(log_path), "inode": None, "size": 0, "mtime": None,
-                                "b0": 0, "b1": None, "note": "dry-run 未截断"}
-            else:
+                    if args.cache == "cold":
+                        # 只搬层②（vkd3d 的磁盘缓存，两个文件名）：移进本跑目录，跑完还原。
+                        # ①shaders.rpf、④GLCache/shaders_dump、③驱动缓存一律不碰。
+                        moved = _cache_move_out(pkg, run_dir)
+                        # 有效 seed 要写进指纹：冷跑实际是在"没有缓存"的前提下跑的，
+                        # 和 warm 跑用同一个 seed 记就会让 env_hash 骗人。
+                        env["cache"]["layer2_before"] = env["cache"]["layer2"]
+                        env["cache"]["layer2"] = _cache_state(pkg)
+                        out_lines.append("cold: moved " + (", ".join(moved) or "（本来就没有）"))
+                        emit("   cold：搬走层② " + (", ".join(moved) or "（本来就没有）"))
+                    elif env["cache"]["layer2"]["seed"] == "none":
+                        # 声明 warm 但根本没有缓存 = 假热，两组一混就把冷热差异当成回归
+                        emit("   !! cache=warm 但包里没有 vkd3d 缓存（这次其实是冷跑）",
+                              file=sys.stderr)
+                        out_lines.append("WARN cache=warm 但层②为空")
+                    log_info = _truncate_log(log_path)
+                env["run"]["log"] = log_info
+                (run_dir / "env.json").write_text(
+                    json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
+                (run_dir / "env.pre.json").write_text(
+                    json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                if args.dry_run:
+                    out_lines.append("dry-run: 未启动")
+                    (run_dir / "residue.txt").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+                    emit("   dry-run：只搭目录与环境，不启动")
+                    continue
+
+                pre_scoped, _pre_everyone = _residue(prefix, wide=True)
+                if pre_scoped:
+                    out_lines.append(f"PRE_RESIDUE {len(pre_scoped)} 个（先清）")
+                    _kill_pids([p for p, _, _ in pre_scoped])
+                    time.sleep(0.5)
+
+                run_env = dict(child_env)
+                rc, end_us, watchdog, wall, t0_us = _launch(
+                    argv, pkg, run_env, run_dir / "stdout.log", run_dir / "stderr.ts",
+                    args.seconds, args.grace, log_path, args.max_log_mb)
+
+                b1 = log_path.stat().st_size if log_path.exists() else 0
+                env["run"]["log"]["b1"] = b1
+                log_trunc = not log_path.exists() or b1 < log_info["size"]
+                if log_trunc:
+                    out_lines.append("WARN 日志在跑中变小：可能被外部截断")
+
+                residue_before, residue_list = _cleanup(prefix, proton_dir, args.kill_all, out_lines)
+                (run_dir / "residue.txt").write_text(
+                    "\n".join(out_lines) + f"\nresidue={residue_before}\n", encoding="utf-8")
+
+                # 先看这一跑有没有改写层②，再还原
+                cache_after = _cache_state(pkg)
+                cache_touched = cache_after["seed"] != env["cache"]["layer2"]["seed"] or bool(
+                    set(cache_after["files"]) - set(env["cache"]["layer2"]["files"]))
+                # 冷跑会还原，所以"写了缓存"不污染下一跑；只有 warm 跑才让第二跑的底变了
+                cache_written = cache_touched and args.cache != "cold"
                 if args.cache == "cold":
-                    # 只搬层②（vkd3d 的磁盘缓存，两个文件名）：移进本跑目录，跑完还原。
-                    # ①shaders.rpf、④GLCache/shaders_dump、③驱动缓存一律不碰。
-                    moved = _cache_move_out(pkg, run_dir)
-                    # 有效 seed 要写进指纹：冷跑实际是在"没有缓存"的前提下跑的，
-                    # 和 warm 跑用同一个 seed 记就会让 env_hash 骗人。
-                    env["cache"]["layer2_before"] = env["cache"]["layer2"]
-                    env["cache"]["layer2"] = _cache_state(pkg)
-                    out_lines.append("cold: moved " + (", ".join(moved) or "（本来就没有）"))
-                    emit("   cold：搬走层② " + (", ".join(moved) or "（本来就没有）"))
-                elif env["cache"]["layer2"]["seed"] == "none":
-                    # 声明 warm 但根本没有缓存 = 假热，两组一混就把冷热差异当成回归
-                    emit("   !! cache=warm 但包里没有 vkd3d 缓存（这次其实是冷跑）",
-                          file=sys.stderr)
-                    out_lines.append("WARN cache=warm 但层②为空")
-                log_info = _truncate_log(log_path)
-            env["run"]["log"] = log_info
-            (run_dir / "env.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
-            (run_dir / "env.pre.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
+                    restored = _cache_restore(pkg, run_dir)
+                    out_lines.append("cold: restored " + (", ".join(restored) or "（无）"))
+                env["cache"]["layer2_after"] = {**cache_after, "touched": cache_touched,
+                                                "written": cache_written}
+                gpu_after = _gpu_info()
+                throttle = bool(gpu_after.get("throttle_active")) or bool(
+                    gpu_after.get("temp_c") is not None and gpu_after["temp_c"] >= 85)
 
-            if args.dry_run:
-                out_lines.append("dry-run: 未启动")
-                (run_dir / "residue.txt").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-                emit("   dry-run：只搭目录与环境，不启动")
-                continue
+                res = analyse(run_dir / "stderr.ts", log_path, rc, b0=log_info["b0"], b1=b1,
+                              end_us=end_us, residue=residue_before, t0_us=t0_us,
+                              cache_written=cache_written, gpu_throttle=throttle)
 
-            pre_scoped, _pre_everyone = _residue(prefix, wide=True)
-            if pre_scoped:
-                out_lines.append(f"PRE_RESIDUE {len(pre_scoped)} 个（先清）")
-                _kill_pids([p for p, _, _ in pre_scoped])
-                time.sleep(0.5)
+                # 跑后补指纹：帧间隔声明、包状态、GPU 尾巴
+                env["frame_interval_us"] = res["frame_interval_us"]
+                env["post"] = {"gpu": gpu_after,
+                               "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                env["run"].update({"rc": rc, "wall_s": wall, "watchdog": watchdog})
+                env["dlls"] = _dlls_info(dll_dir, pkg)
+                env["staged_ok"] = not env["dlls"]["staged_mismatch"]
+                (run_dir / "env.json").write_text(
+                    json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            run_env = dict(child_env)
-            rc, end_us, watchdog, wall, t0_us = _launch(
-                argv, pkg, run_env, run_dir / "stdout.log", run_dir / "stderr.ts",
-                args.seconds, args.grace, log_path, args.max_log_mb)
+                # 原包校验：8 个 shim 跑后必须仍等于 build（证明我们写进去的没被别的进程改）
+                stages = [f"{'OK  ' if env['staged_ok'] else 'FAIL'} {s} "
+                          f"{env['dlls']['staged'][s][:16]} {env['dlls']['build'][s][:16]}"
+                          for s in SHIMS]
+                (run_dir / "dlls.sha256").write_text("\n".join(
+                    f"{env['dlls']['staged'][s]}  {s}.dll" for s in SHIMS) + "\n", encoding="utf-8")
+                (run_dir / "original-verify.log").write_text("\n".join(stages) + "\n",
+                                                             encoding="utf-8")
 
-            b1 = log_path.stat().st_size if log_path.exists() else 0
-            env["run"]["log"]["b1"] = b1
-            log_trunc = not log_path.exists() or b1 < log_info["size"]
-            if log_trunc:
-                out_lines.append("WARN 日志在跑中变小：可能被外部截断")
+                summary = {**res, "run_id": run_id, "tag": args.tag, "cache": args.cache,
+                           "rc": rc, "wall_s": wall, "watchdog": watchdog,
+                           "env_hash": env_hash(env), "git": env["git"]["sha"][:12],
+                           "git_dirty": env["git"]["dirty"], "dir": run_id,
+                           "frame_interval_us": res["frame_interval_us"],
+                           "staged_ok": env["staged_ok"], "residue": residue_before,
+                           "log_bytes": b1, "cache_seed": env["cache"]["layer2"]["seed"],
+                           "cache_written": cache_written}
+                (run_dir / "summary.json").write_text(
+                    json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+                _append_index(summary)
+                summary_rows.append(summary)
 
-            residue_before, residue_list = _cleanup(prefix, proton_dir, args.kill_all, out_lines)
-            (run_dir / "residue.txt").write_text(
-                "\n".join(out_lines) + f"\nresidue={residue_before}\n", encoding="utf-8")
+                def _f(v, unit=""):
+                    return "-" if v is None else f"{v}{unit}"
 
-            # 先看这一跑有没有改写层②，再还原
-            cache_after = _cache_state(pkg)
-            cache_touched = cache_after["seed"] != env["cache"]["layer2"]["seed"] or bool(
-                set(cache_after["files"]) - set(env["cache"]["layer2"]["files"]))
-            # 冷跑会还原，所以"写了缓存"不污染下一跑；只有 warm 跑才让第二跑的底变了
-            cache_written = cache_touched and args.cache != "cold"
-            if args.cache == "cold":
-                restored = _cache_restore(pkg, run_dir)
-                out_lines.append("cold: restored " + (", ".join(restored) or "（无）"))
-            env["cache"]["layer2_after"] = {**cache_after, "touched": cache_touched,
-                                            "written": cache_written}
-            gpu_after = _gpu_info()
-            throttle = bool(gpu_after.get("throttle_active")) or bool(
-                gpu_after.get("temp_c") is not None and gpu_after["temp_c"] >= 85)
-
-            res = analyse(run_dir / "stderr.ts", log_path, rc, b0=log_info["b0"], b1=b1,
-                          end_us=end_us, residue=residue_before, t0_us=t0_us,
-                          cache_written=cache_written, gpu_throttle=throttle)
-
-            # 跑后补指纹：帧间隔声明、包状态、GPU 尾巴
-            env["frame_interval_us"] = res["frame_interval_us"]
-            env["post"] = {"gpu": gpu_after,
-                           "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-            env["run"].update({"rc": rc, "wall_s": wall, "watchdog": watchdog})
-            env["dlls"] = _dlls_info(dll_dir, pkg)
-            env["staged_ok"] = not env["dlls"]["staged_mismatch"]
-            (run_dir / "env.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
-
-            # 原包校验：8 个 shim 跑后必须仍等于 build（证明我们写进去的没被别的进程改）
-            stages = [f"{'OK  ' if env['staged_ok'] else 'FAIL'} {s} "
-                      f"{env['dlls']['staged'][s][:16]} {env['dlls']['build'][s][:16]}"
-                      for s in SHIMS]
-            (run_dir / "dlls.sha256").write_text("\n".join(
-                f"{env['dlls']['staged'][s]}  {s}.dll" for s in SHIMS) + "\n", encoding="utf-8")
-            (run_dir / "original-verify.log").write_text("\n".join(stages) + "\n",
-                                                         encoding="utf-8")
-
-            summary = {**res, "run_id": run_id, "tag": args.tag, "cache": args.cache,
-                       "rc": rc, "wall_s": wall, "watchdog": watchdog,
-                       "env_hash": env_hash(env), "git": env["git"]["sha"][:12],
-                       "git_dirty": env["git"]["dirty"], "dir": run_id,
-                       "frame_interval_us": res["frame_interval_us"],
-                       "staged_ok": env["staged_ok"], "residue": residue_before,
-                       "log_bytes": b1, "cache_seed": env["cache"]["layer2"]["seed"],
-                       "cache_written": cache_written}
-            (run_dir / "summary.json").write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-            _append_index(summary)
-            summary_rows.append(summary)
-
-            def _f(v, unit=""):
-                return "-" if v is None else f"{v}{unit}"
-
-            emit(f"   rc={rc} class={summary['class']}"
-                  f" bucket={_f(summary.get('bucket'))}"
-                  f" c_last={_f(summary.get('c_last'))} W={_f(summary.get('W_s'), 's')}"
-                  f" R={_f(summary.get('R_median'))} first={_f(summary.get('first_present_s'), 's')}"
-                  f" wall={wall}s"
-                  + (f" degraded={'+'.join(summary['degraded_reasons'])}"
-                     if summary.get("degraded") else "")
-                  + (f" watchdog={watchdog}" if watchdog else "")
-                  + (" residue!" if residue_before else ""))
-            if not residue_before:
-                emit("   残留进程：无")
-            time.sleep(1)
+                emit(f"   rc={rc} class={summary['class']}"
+                      f" bucket={_f(summary.get('bucket'))}"
+                      f" c_last={_f(summary.get('c_last'))} W={_f(summary.get('W_s'), 's')}"
+                      f" R={_f(summary.get('R_median'))} first={_f(summary.get('first_present_s'), 's')}"
+                      f" wall={wall}s"
+                      + (f" degraded={'+'.join(summary['degraded_reasons'])}"
+                         if summary.get("degraded") else "")
+                      + (f" watchdog={watchdog}" if watchdog else "")
+                      + (" residue!" if residue_before else ""))
+                if not residue_before:
+                    emit("   残留进程：无")
+                time.sleep(1)
+        except DeployError as exc:
+            emit(f"!! {exc}", err=True)
+            return 2
+        finally:
+            if deployed:
+                restore_rc = deploy_end(pkg)
+                if restore_rc != 0:
+                    emit("!! 还原失败：包内仍是我们的 DLL，"
+                         f"原件与状态保留在 {pkg / '.xbgtasix-deploy'}", err=True)
 
     bad = [r for r in summary_rows if r["class"] != "VALID_TIMEOUT"]
     if summary_rows:
         emit(f"== {len(summary_rows)} 跑：{len(summary_rows) - len(bad)} 有效 / {len(bad)} 无效")
         for r in bad:
             emit(f"   !! {r['run_id']}: {r['class']}")
+    if restore_rc != 0:
+        return 2
     return 0
 
 
@@ -1592,6 +1649,8 @@ def main(argv=None) -> int:
     rn.add_argument("--grace", type=int, default=10, help="timeout -k 的宽限秒数")
     rn.add_argument("--max-log-mb", type=int, default=64)
     rn.add_argument("--no-copy", action="store_true", help="不覆盖包里的 shim")
+    rn.add_argument("--force-run", action="store_true",
+                    help="包里有看不懂的残留（原件已丢失等）时强行部署")
     rn.add_argument("--kill-all", action="store_true",
                     help="残留检查扩到全场 game_scar*/wineserver（等同 run_game.sh 的清场）")
     rn.add_argument("--package", default=str(ROOT.parent / "GTA6.Xbox.v1.0.2.1-CYBERLEEK"))

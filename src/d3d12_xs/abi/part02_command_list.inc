@@ -135,6 +135,43 @@ static_assert(offsetof(XboxCommandListPrefix, api_limit) == 0x30);
 static_assert(offsetof(XboxCommandListPrefix, title_state) == 0x40);
 static_assert(sizeof(XboxCommandListPrefix) == 0x568);
 
+#if defined(XBGTASIX_SHADER_BRIDGE)
+struct ListRootValue {
+    enum class Kind { Unset, Constants, Table, Cbv, Srv, Uav };
+    Kind kind = Kind::Unset;
+    UINT64 handle = 0;
+    UINT64 valid_words = 0;
+    std::array<UINT, detail::kMaxRootWords> words{};
+};
+
+struct ListRootState {
+    ID3D12RootSignature* signature = nullptr;
+    bool overridden = false;
+    std::array<ListRootValue, detail::kGuestRootSlots> slots{};
+};
+
+struct ListStreamState {
+    struct Heap {
+        UINT64 start = 0;
+        UINT count = 0, stride = 0;
+    };
+    std::array<Heap, 2> heaps{};  // CBV/SRV/UAV and sampler, in D3D12 heap type order.
+    std::array<ListRootState, 2> roots{};
+    Microsoft::WRL::ComPtr<detail::PipelineBindings> binding;
+    D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+};
+
+struct ListRenderSample {
+    diag::SampleTarget target;
+    diag::RgbaReadback pixels;
+    diag::DrawStatistics stats;
+    D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    UINT64 serial = 0;
+    bool pixels_recorded = false;
+    bool reported = false;
+};
+#endif
+
 struct CommandListProxy {
     // This title inlines a put-buffer fast path. Equal cursor and limits select
     // the SDK's out-of-line calls and keep guest packet writes off host memory.
@@ -142,6 +179,11 @@ struct CommandListProxy {
     ID3D12GraphicsCommandList* pc;
     std::atomic<ULONG> refs{1};
     DeviceProxy* owner = nullptr;
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    ListStreamState stream{};
+    diag::SampleTarget bound_target{};
+    std::unique_ptr<ListRenderSample> render_sample{};
+#endif
 };
 static_assert(offsetof(CommandListProxy, xbox) == 0);
 
@@ -206,7 +248,16 @@ inline HRESULT WINAPI list_reset(CommandListProxy* self, ID3D12CommandAllocator*
                                  ID3D12PipelineState* initial_pso) {
     xbgtasix::logf("[d3d12_xs] Xbox command list Reset allocator=%p pso=%p",
                    static_cast<void*>(allocator), static_cast<void*>(initial_pso));
-    return self->pc->Reset(unwrap_list_allocator(allocator), initial_pso);
+    const HRESULT hr = self->pc->Reset(unwrap_list_allocator(allocator), initial_pso);
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    if (SUCCEEDED(hr)) {
+        self->stream = {};
+        self->stream.binding = detail::pipeline_bindings(initial_pso);
+        self->bound_target = {};
+        self->render_sample.reset();
+    }
+#endif
+    return hr;
 }
 
 inline HRESULT WINAPI list_reset_x(CommandListProxy* self, ID3D12CommandAllocator* allocator,
@@ -227,8 +278,23 @@ inline void WINAPI list_set_descriptor_heaps(CommandListProxy* self, UINT count,
         if (heaps[i]) native[bound_count++] = unwrap_descriptor_heap(heaps[i]);
     }
     self->pc->SetDescriptorHeaps(bound_count, native.data());
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    self->stream.heaps = {};
+    if (self->owner) {
+        auto* pc = static_cast<ID3D12Device*>(self->owner->pc);
+        for (UINT i = 0; i < bound_count; ++i) {
+            const auto desc = native[i]->GetDesc();
+            if (desc.Type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) continue;
+            self->stream.heaps[desc.Type] = {
+                native[i]->GetGPUDescriptorHandleForHeapStart().ptr, desc.NumDescriptors,
+                pc->GetDescriptorHandleIncrementSize(desc.Type)
+            };
+        }
+    }
+#endif
 }
 
+#if !defined(XBGTASIX_SHADER_BRIDGE)
 inline void WINAPI list_set_compute_root_signature(CommandListProxy* self, ID3D12RootSignature* root) {
     self->pc->SetComputeRootSignature(root);
 }
@@ -246,6 +312,7 @@ inline void WINAPI list_set_graphics_root_descriptor_table(CommandListProxy* sel
                                                             D3D12_GPU_DESCRIPTOR_HANDLE handle) {
     self->pc->SetGraphicsRootDescriptorTable(index, {translate_gpu(handle.ptr)});
 }
+#endif
 
 inline HRESULT translate_guest_buffer_read(CommandListProxy* self, D3D12_GPU_VIRTUAL_ADDRESS& address,
                                             UINT64 bytes) {
@@ -260,6 +327,9 @@ inline HRESULT translate_guest_buffer_read(CommandListProxy* self, D3D12_GPU_VIR
     return hr;
 }
 
+#if defined(XBGTASIX_SHADER_BRIDGE)
+#include "pipeline_list.inc"
+#else
 inline void WINAPI list_set_graphics_root_srv(CommandListProxy* self, UINT index,
                                               D3D12_GPU_VIRTUAL_ADDRESS address) {
     const auto guest = address;
@@ -275,6 +345,7 @@ inline void WINAPI list_set_graphics_root_srv(CommandListProxy* self, UINT index
     }
     self->pc->SetGraphicsRootShaderResourceView(index, address);
 }
+#endif
 
 inline void WINAPI list_set_depth_bounds(CommandListProxy* self, FLOAT min, FLOAT max) {
     ID3D12GraphicsCommandList1* list = nullptr;
@@ -346,6 +417,10 @@ inline void WINAPI list_om_set_render_targets(CommandListProxy* self, UINT count
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_t{};
     for (UINT i = 0; i < handle_count; ++i) local[i] = translate_cpu(rtvs[i]);
     if (dsv) dsv_t = translate_cpu(*dsv);
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    if (diag::readback_enabled() && self->owner)
+        self->bound_target = count ? self->owner->sample_targets.get(local[0]) : diag::SampleTarget{};
+#endif
     static_cast<ID3D12GraphicsCommandList*>(self->pc)
         ->OMSetRenderTargets(count, count ? local : nullptr, single_handle, dsv ? &dsv_t : nullptr);
 }
@@ -443,8 +518,8 @@ inline void WINAPI list_clear_uav_float(CommandListProxy* self, D3D12_GPU_DESCRI
 // 资源状态永远不转换，之后 clear/copy 就会撞上空句柄。
 inline void WINAPI list_barrier7(CommandListProxy* self, UINT group_count,
                                  const D3D12_BARRIER_GROUP* groups) {
-    static int seen = 0;
-    if (seen++ < 8) {
+    static std::atomic<unsigned> seen{0};
+    if (seen.fetch_add(1, std::memory_order_relaxed) < 8) {
         unsigned total = 0;
         if (groups) {
             for (UINT i = 0; i < group_count; ++i) {
@@ -455,8 +530,46 @@ inline void WINAPI list_barrier7(CommandListProxy* self, UINT group_count,
                        static_cast<const void*>(groups));
     }
 #if defined(__MINGW64_VERSION_MAJOR) || defined(__d3d12_h__)
-    auto* l7 = static_cast<ID3D12GraphicsCommandList7*>(self->pc);
-    l7->Barrier(group_count, groups);
+    if (!group_count || !groups) return;
+    PresentCom<ID3D12GraphicsCommandList7> native;
+    if (FAILED(self->pc->QueryInterface(IID_PPV_ARGS(native.out())))) return;
+
+    // Xbox uses layout 31 for the back buffer's presentation side of the
+    // transition. On desktop that layout is expressed as PRESENT (COMMON).
+    constexpr auto xbox_present = static_cast<D3D12_BARRIER_LAYOUT>(31);
+    const auto is_present = [=](D3D12_BARRIER_LAYOUT layout, D3D12_BARRIER_SYNC sync,
+                               D3D12_BARRIER_ACCESS access) {
+        return layout == xbox_present && sync == D3D12_BARRIER_SYNC_NONE &&
+               access == D3D12_BARRIER_ACCESS_NO_ACCESS;
+    };
+
+    std::vector<D3D12_BARRIER_GROUP> translated;
+    std::vector<std::vector<D3D12_TEXTURE_BARRIER>> textures;
+    for (UINT i = 0; i < group_count; ++i) {
+        const auto& group = groups[i];
+        if (group.Type != D3D12_BARRIER_TYPE_TEXTURE || !group.NumBarriers || !group.pTextureBarriers) continue;
+        const auto* first = group.pTextureBarriers;
+        const auto* last = first + group.NumBarriers;
+        const auto has_present = [&](const D3D12_TEXTURE_BARRIER& b) {
+            return is_present(b.LayoutBefore, b.SyncBefore, b.AccessBefore) ||
+                   is_present(b.LayoutAfter, b.SyncAfter, b.AccessAfter);
+        };
+        if (std::none_of(first, last, has_present)) continue;
+        if (translated.empty()) {
+            translated.assign(groups, groups + group_count);
+            textures.resize(group_count);
+        }
+        auto& barriers = textures[i];
+        barriers.assign(first, last);
+        for (auto& barrier : barriers) {
+            if (is_present(barrier.LayoutBefore, barrier.SyncBefore, barrier.AccessBefore))
+                barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_PRESENT;
+            if (is_present(barrier.LayoutAfter, barrier.SyncAfter, barrier.AccessAfter))
+                barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_PRESENT;
+        }
+        translated[i].pTextureBarriers = barriers.data();
+    }
+    native.get()->Barrier(group_count, translated.empty() ? groups : translated.data());
 #else
     (void)self;
 #endif
@@ -490,12 +603,32 @@ inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (n == 9) return reinterpret_cast<Slot>(&list_close);
     if (n == 10) return reinterpret_cast<Slot>(&list_reset);
     if (n == 15) return reinterpret_cast<Slot>(&list_copy_buffer_region);
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    if (xbox && n == 11) return reinterpret_cast<Slot>(&list_clear_state_stream);
+    if (xbox && n == 12) return reinterpret_cast<Slot>(&list_draw_stream);
+    if (xbox && n == 13) return reinterpret_cast<Slot>(&list_draw_indexed_stream);
+    if (xbox && n == 14) return reinterpret_cast<Slot>(&list_dispatch_stream);
+    if (xbox && n == 20) return reinterpret_cast<Slot>(&list_topology_stream);
+    if (xbox && n == 25) return reinterpret_cast<Slot>(&list_set_pipeline_stream);
+    if (xbox && n == 37) return reinterpret_cast<Slot>(&list_root_constant<true>);
+    if (xbox && n == 38) return reinterpret_cast<Slot>(&list_root_constant<false>);
+    if (xbox && n == 39) return reinterpret_cast<Slot>(&list_root_constants<true>);
+    if (xbox && n == 40) return reinterpret_cast<Slot>(&list_root_constants<false>);
+    if (xbox && n == 41) return reinterpret_cast<Slot>(&list_root_view<true, ListRootValue::Kind::Cbv>);
+    if (xbox && n == 42) return reinterpret_cast<Slot>(&list_root_view<false, ListRootValue::Kind::Cbv>);
+    if (xbox && n == 43) return reinterpret_cast<Slot>(&list_root_view<true, ListRootValue::Kind::Srv>);
+    if (xbox && n == 45) return reinterpret_cast<Slot>(&list_root_view<true, ListRootValue::Kind::Uav>);
+    if (xbox && n == 46) return reinterpret_cast<Slot>(&list_root_view<false, ListRootValue::Kind::Uav>);
+    if (xbox && n == 51) return reinterpret_cast<Slot>(&list_clear_dsv);
+    if (xbox && n == 53) return reinterpret_cast<Slot>(&list_clear_uav_uint);
+    if (xbox && n == 54) return reinterpret_cast<Slot>(&list_clear_uav_float);
+#endif
+    if (xbox && n == 44) return reinterpret_cast<Slot>(&list_set_graphics_root_srv);
     if (n == (xbox ? 32 : 28)) return reinterpret_cast<Slot>(&list_set_descriptor_heaps);
     if (n == (xbox ? 33 : 29)) return reinterpret_cast<Slot>(&list_set_compute_root_signature);
     if (n == (xbox ? 34 : 30)) return reinterpret_cast<Slot>(&list_set_graphics_root_signature);
     if (n == (xbox ? 35 : 31)) return reinterpret_cast<Slot>(&list_set_compute_root_descriptor_table);
     if (n == (xbox ? 36 : 32)) return reinterpret_cast<Slot>(&list_set_graphics_root_descriptor_table);
-    if (xbox && n == 44) return reinterpret_cast<Slot>(&list_set_graphics_root_srv);
     if (n == 46) return reinterpret_cast<Slot>(&list_om_set_render_targets);
     if (n == 47) return xbox ? reinterpret_cast<Slot>(&list_set_index_buffer)
                             : reinterpret_cast<Slot>(&list_clear_dsv);
@@ -551,6 +684,7 @@ inline void* wrap_command_list(ID3D12GraphicsCommandList* owned_pc_ref, bool xbo
     if (proxy) {
         proxy->owner = owner;
         if (owner) add_ref(owner);
+        diag::label_gpu_object(owned_pc_ref, L"game list");
     } else {
         owned_pc_ref->Release();
     }

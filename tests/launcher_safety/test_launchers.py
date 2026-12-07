@@ -4,6 +4,9 @@
 
 Run: python tests/launcher_safety/test_launchers.py
 On Windows set XBGTASIX_TEST_BASH to Git for Windows' bash.exe.
+
+夹具在 launcher_fixture.py；部署/还原状态机的用例在 test_deploy_restore.py（本文件末尾
+显式 import 它，这样 CI 那条 `python tests/launcher_safety/test_launchers.py` 会一起跑到）。
 """
 import os
 from pathlib import Path
@@ -14,142 +17,11 @@ import tempfile
 import time
 import unittest
 
-
-ROOT = Path(__file__).resolve().parents[2]
-SHIMS = ("xgameruntime.dll", "xmem.dll", "d3d12_xs.dll", "AcpHal.dll",
-         "xapu.dll", "chad.dll", "xg_xs.dll", "XCRDAPI.dll")
+from launcher_fixture import ROOT, SHIMS, LauncherFixture, shell_path
+from test_deploy_restore import DeployRestoreCases, DeployStateFormat  # noqa: F401  (用例发现用)
 
 
-def shell_path(path):
-    path = Path(path).resolve().as_posix()
-    if os.name == "nt":
-        return "/" + path[0].lower() + path[2:]
-    return path
-
-
-class LauncherSafety(unittest.TestCase):
-    def setUp(self):
-        self.bash = os.environ.get("XBGTASIX_TEST_BASH") or shutil.which("bash")
-        if not self.bash:
-            self.skipTest("Bash is required")
-        self.temp = tempfile.TemporaryDirectory(prefix="xbgtasix-launcher-test-")
-        self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
-        self.pkg = self.base / "package"
-        self.dlls = self.base / "dlls"
-        self.proton = self.base / "fake proton"
-        for path in (self.pkg, self.dlls, self.proton / "bin", self.base / "tmp",
-                     self.base / "home", self.base / "control"):
-            path.mkdir(parents=True)
-        (self.pkg / "game_scarlett_master.exe").write_text("synthetic placeholder\n")
-        for name in SHIMS:
-            (self.pkg / name).write_text("original " + name)
-            (self.dlls / name).write_text("replacement " + name)
-        runner = self.proton / "bin" / "wine"
-        runner.write_text(r'''#!/usr/bin/env bash
-printf 'wine\n' >> "$CONTROL/runner"
-if [ "${HOLD_TEST_RUNNER:-}" = 1 ]; then
-    touch "$CONTROL/ready"
-    for _ in {1..1000}; do
-        [ ! -e "$CONTROL/release" ] || break
-        builtin command sleep 0.01
-    done
-fi
-if [ -n "${REMOVE_TEST_BACKUP:-}" ]; then
-    for backup in "$TMPDIR"/xbgtasix-run.*/originals/"$REMOVE_TEST_BACKUP"; do
-        builtin command rm -f -- "$backup"
-    done
-fi
-if [ "${FAKE_WINE_DESCENDANT:-}" = 1 ]; then
-    ( trap '' TERM; printf '%s\n' "$BASHPID" > "$CONTROL/descendant"; exec sleep 30 ) &
-    for _ in {1..100}; do
-        [ -s "$CONTROL/descendant" ] && break
-        builtin command sleep 0.01
-    done
-fi
-exit "${FAKE_WINE_RC:-0}"
-''', encoding="utf-8", newline="\n")
-        runner.chmod(0o755)
-        self.runner = runner
-        prelude = self.base / "prelude.sh"
-        prelude.write_text(r'''# All process-control commands are intercepted before reading a launcher.
-ps() { printf 'ps\n' >> "$CONTROL/processes"; }
-kill() {
-    if [ "${REAL_TEST_PROCESS_GROUPS:-}" = 1 ]; then builtin kill "$@"; return; fi
-    printf '%s\n' "$*" >> "$CONTROL/kills"; return 1
-}
-sleep() { if [ "${REAL_TEST_PROCESS_GROUPS:-}" = 1 ]; then builtin command sleep "$@"; fi; }
-wineserver() { printf 'wineserver\n' >> "$CONTROL/processes"; }
-setsid() {
-    if [ "${REAL_TEST_PROCESS_GROUPS:-}" = 1 ]; then exec setsid "$@"; else "$@"; fi
-}
-timeout() {
-    if [ "${1:-}" = -k ]; then shift 2; fi
-    shift
-    if [ "${FAKE_SIGNAL:-}" = TERM ]; then
-        builtin kill -TERM "$$"
-        return 37
-    fi
-    "$@"
-}
-command() {
-    if [ "${1:-}" = -v ] && [ "${2:-}" = bwrap ] && [ "${NO_TEST_BWRAP:-}" = 1 ]; then
-        return 1
-    fi
-    builtin command "$@"
-}
-bwrap() { printf '%s\n' "$@" > "$CONTROL/bwrap.args"; }
-cp() {
-    if [ -n "${FAIL_GAME_BACKUP:-}" ]; then
-        case "${@: -1}" in
-            "$PKG/$FAIL_GAME_BACKUP.orig"|"$PKG/$FAIL_GAME_BACKUP.orig.tmp."*)
-                printf 'partial backup\n' > "${@: -1}"
-                return 1 ;;
-        esac
-    fi
-    if [ -n "${FAIL_COPY:-}" ] && [ "${@: -1}" = "$PKG/$FAIL_COPY" ]; then
-        local arg
-        for arg in "$@"; do
-            if [ "$arg" = "$DLL_DIR/$FAIL_COPY" ]; then
-                printf 'partial write\n' > "$PKG/$FAIL_COPY"
-                return 1
-            fi
-        done
-    fi
-    builtin command cp "$@"
-}
-mv() {
-    if [ -n "${FAIL_GAME_RESTORE:-}" ] && [ "${@: -1}" = "$PKG/$FAIL_GAME_RESTORE" ]; then
-        return 1
-    fi
-    builtin command mv "$@"
-}
-''', encoding="utf-8", newline="\n")
-        self.env = dict(os.environ)
-        self.env.update({
-            "BASH_ENV": shell_path(prelude),
-            "CONTROL": shell_path(self.base / "control"),
-            "HOME": shell_path(self.base / "home"),
-            "TMPDIR": shell_path(self.base / "tmp"),
-            "PKG": shell_path(self.pkg),
-            "DLL_DIR": shell_path(self.dlls),
-            "PROTON_DIR": shell_path(self.proton),
-            "WINE": shell_path(runner),
-            "WINEPREFIX": shell_path(self.base / "prefix"),
-            "WINEPREFIX_TEMPLATE": shell_path(self.base / "absent-template"),
-        })
-
-    def run_launcher(self, name, *args, **env):
-        return subprocess.run([self.bash, "--noprofile", "--norc",
-                               shell_path(ROOT / "tools" / name), *args],
-                              cwd=self.base, env={**self.env, **env},
-                              capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=15)
-
-    def package_contents(self):
-        return {str(p.relative_to(self.pkg)): p.read_bytes()
-                for p in self.pkg.rglob("*") if p.is_file()}
-
+class LauncherSafety(LauncherFixture):
     def test_missing_bwrap_refuses_to_modify_package(self):
         before = self.package_contents()
         result = self.run_launcher("run_isolated.sh", NO_TEST_BWRAP="1")
@@ -249,10 +121,11 @@ mv() {
         self.assertFalse((self.base / "control" / "runner").exists())
 
     def test_missing_backup_is_an_error_and_does_not_delete_existing_shim(self):
+        # 原件副本被删掉 = 还原做不出来：rc=2、替身不删、状态保留（见 state=restore_failed）
         result = self.run_launcher("run_isolated.sh", "--no-bwrap", REMOVE_TEST_BACKUP="xmem.dll")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue((self.pkg / "xmem.dll").exists())
-        self.assertTrue(list((self.base / "tmp").glob("xbgtasix-run.*/originals")))
+        self.assertTrue((self.pkg / ".xbgtasix-deploy" / "originals" / "chad.dll").exists())
 
     def test_direct_term_restores_files(self):
         before = self.package_contents()
@@ -272,44 +145,6 @@ mv() {
     def test_game_launcher_preserves_failure_exit_code(self):
         result = self.run_launcher("run_game.sh", "--no-copy", FAKE_WINE_RC="41")
         self.assertEqual(result.returncode, 41, result.stdout + result.stderr)
-
-    def test_game_launcher_backup_failure_never_overwrites_originals(self):
-        originals = {name: (self.pkg / name).read_bytes() for name in SHIMS}
-        result = self.run_launcher("run_game.sh", FAIL_GAME_BACKUP="chad.dll")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        for name, data in originals.items():
-            self.assertEqual((self.pkg / name).read_bytes(), data, name)
-        self.assertFalse((self.pkg / "chad.dll.orig").exists())
-        self.assertFalse(list(self.pkg.glob("*.orig.tmp.*")))
-        self.assertFalse((self.base / "control" / "runner").exists())
-
-    def test_game_launcher_rejects_backup_directory_before_deployment(self):
-        (self.pkg / "chad.dll.orig").mkdir()
-        before = self.package_contents()
-        result = self.run_launcher("run_game.sh")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(self.package_contents(), before)
-        self.assertTrue((self.pkg / "chad.dll.orig").is_dir())
-        self.assertFalse((self.base / "control" / "runner").exists())
-
-    def test_game_launcher_restore_failure_preserves_backup(self):
-        backup = self.pkg / "chad.dll.orig"
-        backup.write_text("saved original")
-        before = self.package_contents()
-        result = self.run_launcher("run_game.sh", "--restore", FAIL_GAME_RESTORE="chad.dll")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(self.package_contents(), before)
-
-    def test_game_launcher_preserves_existing_backup_and_restores_it(self):
-        backup = self.pkg / "chad.dll.orig"
-        backup.write_text("older original")
-        result = self.run_launcher("run_game.sh")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(backup.read_text(), "older original")
-        result = self.run_launcher("run_game.sh", "--restore")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.pkg / "chad.dll").read_text(), "older original")
-        self.assertFalse(backup.exists())
 
     def test_game_launcher_does_not_scan_or_stop_other_wine_sessions(self):
         result = self.run_launcher("run_game.sh", "--no-copy")

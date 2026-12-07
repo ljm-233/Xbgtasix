@@ -11,6 +11,7 @@
 
 #include "frame_events.h"
 #include "present_x.h"
+#include "d3d12_xs/descriptor_heap_abi.h"
 
 extern "C" HRESULT WINAPI D3D12XboxCreateDevice(IUnknown*, void*, REFIID, void**);
 
@@ -36,6 +37,25 @@ bool equal(const D3D12_HEAP_PROPERTIES& a, const D3D12_HEAP_PROPERTIES& b) {
     return a.Type == b.Type && a.CPUPageProperty == b.CPUPageProperty &&
            a.MemoryPoolPreference == b.MemoryPoolPreference &&
            a.CreationNodeMask == b.CreationNodeMask && a.VisibleNodeMask == b.VisibleNodeMask;
+}
+
+int check_descriptor_stride() {
+    using namespace xbgtasix::d3d12::detail;
+    constexpr SIZE_T guest = 0x100000, native = 0x200000;
+    constexpr UINT64 gpu = 0x300000;
+    {
+        std::lock_guard lock(descriptor_maps_mutex());
+        handle_maps().push_back({guest, 64 * 3, native, gpu, 32, 64, 2});
+    }
+    const bool mapped = translate_cpu({guest + 64}).ptr == native + 32 &&
+                        translate_gpu(guest + 64) == gpu + 32;
+    const bool bounded = translate_cpu({guest + 128}).ptr == 0 &&
+                         translate_gpu(guest + 128) == 0;
+    forget_descriptor_heap(guest);
+    if (!mapped || !bounded || translate_gpu(guest + 64) != guest + 64)
+        return fail("descriptor mapping must use the guest index and native capacity");
+    std::puts("[t41] descriptor mapping passed for 64-byte guest and 32-byte native stride");
+    return 0;
 }
 
 using XboxListCall = HRESULT (WINAPI*)(ID3D12Device*, const void*, ID3D12CommandAllocator*,
@@ -197,6 +217,7 @@ int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const int stride = check_descriptor_stride()) return stride;
     const bool hardware = argc == 2 && std::strcmp(argv[1], "--hardware") == 0;
     if (argc != 1 && !hardware) return fail("usage: t41_d3d12_device_abi [--hardware]");
     void* raw = nullptr;
@@ -290,7 +311,27 @@ int main(int argc, char** argv) {
     hr = create_queue(xbox.get(), direct_desc, __uuidof(ID3D12CommandQueue), &raw);
     if (FAILED(hr) || !raw) return fail("slot 8 must create the title's direct queue", hr);
     Com<ID3D12CommandQueue> direct_queue(static_cast<ID3D12CommandQueue*>(raw));
-    const auto direct = direct_queue->GetDesc();
+    using QueueDescription = D3D12_COMMAND_QUEUE_DESC* (WINAPI*)(
+        ID3D12CommandQueue*, D3D12_COMMAND_QUEUE_DESC*);
+    using QueueFrequency = HRESULT (WINAPI*)(ID3D12CommandQueue*, UINT64*);
+    const auto queue_slots = [](ID3D12CommandQueue* queue) {
+        return *reinterpret_cast<const Slot* const*>(queue);
+    };
+    const auto queue_description = [&](ID3D12CommandQueue* queue) {
+        D3D12_COMMAND_QUEUE_DESC desc{};
+        reinterpret_cast<QueueDescription>(queue_slots(queue)[20])(queue, &desc);
+        return desc;
+    };
+    struct FrequencyResult {
+        UINT64 value = 0;
+        UINT64 canary = 0x8a921df4b6cf4c44ULL;
+    } frequency;
+    hr = reinterpret_cast<QueueFrequency>(queue_slots(direct_queue.get())[18])(
+        direct_queue.get(), &frequency.value);
+    if (FAILED(hr) || !frequency.value || frequency.canary != 0x8a921df4b6cf4c44ULL)
+        return fail("Xbox queue slot 18 must only write the timestamp frequency", hr);
+
+    const auto direct = queue_description(direct_queue.get());
     if (direct.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || direct.Priority != 0 ||
         direct.Flags != D3D12_COMMAND_QUEUE_FLAG_NONE || direct.NodeMask != 1) {
         return fail("slot 8 must preserve the direct queue descriptor");
@@ -348,7 +389,7 @@ int main(int argc, char** argv) {
         hr = native->CreateCommandQueue(&expected, __uuidof(ID3D12CommandQueue), &raw);
         if (FAILED(hr) || !raw) return fail("reference compute queue", hr);
         Com<ID3D12CommandQueue> reference(static_cast<ID3D12CommandQueue*>(raw));
-        const auto actual = queue->GetDesc();
+        const auto actual = queue_description(queue.get());
         const auto native_desc = reference->GetDesc();
         if (actual.Type != native_desc.Type || actual.Priority != native_desc.Priority ||
             actual.Flags != native_desc.Flags || actual.NodeMask != native_desc.NodeMask) {
@@ -425,6 +466,15 @@ int main(int argc, char** argv) {
         hr = xbox->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), &raw);
         if (FAILED(hr) || !raw) return fail("create slot 73 test allocator", hr);
         Com<ID3D12CommandAllocator> allocator(static_cast<ID3D12CommandAllocator*>(raw));
+        void* allocator_owner = nullptr;
+        hr = allocator->GetDevice(__uuidof(ID3D12Device), &allocator_owner);
+        Com<ID3D12Device> allocator_device(static_cast<ID3D12Device*>(allocator_owner));
+        if (FAILED(hr) || allocator_device.get() != xbox.get())
+            return fail("Xbox allocator must return its Xbox device", hr);
+        const Slot* allocator_slots = nullptr;
+        std::memcpy(&allocator_slots, allocator.get(), sizeof(allocator_slots));
+        using AllocationCallback = void (WINAPI*)(ID3D12CommandAllocator*, const void*, void*);
+        reinterpret_cast<AllocationCallback>(allocator_slots[9])(allocator.get(), nullptr, nullptr);
         const UINT desc[] = {static_cast<UINT>(type), 2, 1, 0};
         struct {
             UINT_PTR before = 0x11223344;
