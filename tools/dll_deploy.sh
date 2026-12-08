@@ -239,8 +239,8 @@ dd_collect_entries() {  # $1=1 时允许"包内已是我们的产物"
   DD_E_NAME=(); DD_E_HAD=(); DD_E_SHA=(); DD_FAILED=()
   for name in "${DD_SHIMS[@]}"; do
     dst="$DD_PKG/$name"
-    if [ -d "$dst" ]; then
-      dd_warn "落点不能是目录：$dst"
+    if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+      dd_warn "落点不是普通文件：$dst"
       return 1
     fi
     if [ ! -e "$dst" ]; then
@@ -291,7 +291,7 @@ dd_report_legacy() {
 # ---------------------------------------------------------------- 还原
 # 前提：已持锁；state.json 存在且可读。幂等：可以重复调用。
 dd_restore_inner() {
-  local i name had want got dst src failed=0
+  local i name had want got dst src tmp failed=0
   DD_E_NAME=(); DD_E_HAD=(); DD_E_SHA=()
   dd_load_state || { dd_warn "状态文件读不出来：$DD_STATE"; return 1; }
   if dd_owner_alive && [ "$DD_OWNER_PID" != "$$" ] && [ "$DD_OWNER_PID" != "$DD_OWNER_ARG" ]; then
@@ -304,17 +304,27 @@ dd_restore_inner() {
     dst="$DD_PKG/$name"
     if [ "$had" = 1 ]; then
       src="$DD_ORIG/$name"
-      if [ -f "$src" ]; then
-        # unlink + rename：先写临时名再改名，绝不动正在被映射的那个 inode
-        if ! cp -T --remove-destination -- "$src" "$DD_DIR/.tmp.$name" 2>/dev/null \
-           || ! mv -f -- "$DD_DIR/.tmp.$name" "$dst" 2>/dev/null; then
-          dd_warn "还原失败：$name（文件被占用？）"
-          failed=1; continue
-        fi
-      elif [ -f "$dst" ] && [ -n "$want" ] && [ "$(dd_sha256 "$dst")" = "$want" ]; then
-        :                       # 上一次已经还原过（幂等重入），继续
-      else
-        dd_warn "还原失败：$name（原件副本不见了：$src）"
+      # A rollback before deployment, or an interrupted restore, can already
+      # have the correct original in place. Never replace it with a backup.
+      if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+        dd_warn "还原落点不是普通文件：$name"
+        failed=1; continue
+      fi
+      if [ -f "$dst" ] && [ -n "$want" ] && [ "$(dd_sha256 "$dst")" = "$want" ]; then
+        continue
+      fi
+      if [ -L "$src" ] || [ ! -f "$src" ] || [ -z "$want" ] || [ "$(dd_sha256 "$src")" != "$want" ]; then
+        dd_warn "还原失败：$name（原件副本缺失或校验不通过：$src）"
+        failed=1; continue
+      fi
+      # Validate the staged copy before publishing it; a failed or corrupted
+      # copy must leave the current DLL and the original backup intact.
+      tmp="$DD_DIR/.tmp.$name"
+      if ! cp -T --remove-destination -- "$src" "$tmp" 2>/dev/null \
+         || [ "$(dd_sha256 "$tmp")" != "$want" ] \
+         || ! mv -fT -- "$tmp" "$dst" 2>/dev/null; then
+        rm -f -- "$tmp"
+        dd_warn "还原失败：$name（复制、校验或替换失败）"
         failed=1; continue
       fi
       got=$(dd_sha256 "$dst") || got=
@@ -416,15 +426,14 @@ dd_deploy() {
     else
       dd_say "上次部署没有还原（state=$DD_STATE_VAL, pid ${DD_OWNER_PID:-?} 已退出）—— 先还原"
     fi
+    # Even --force must not overwrite an existing recovery plan after a
+    # failed restore, or start a new transaction before cleanup succeeds.
     if ! dd_restore_inner; then
-      if [ "$force" != 1 ]; then
-        dd_lock_release
-        return 2
-      fi
-      dd_warn "--force-run：还原失败，继续部署（原件状态见上面 !! 行）"
-    else
-      dd_finish_success || true
+      dd_warn "还原失败：保留原件与恢复记录，拒绝重新部署"
+      dd_lock_release
+      return 2
     fi
+    dd_finish_success || { dd_lock_release; return 2; }
   fi
 
   dd_report_legacy

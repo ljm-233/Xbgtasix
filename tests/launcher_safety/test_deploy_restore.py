@@ -200,6 +200,143 @@ class DeployRestoreCases(LauncherFixture):
         self.assertEqual(st["state"], "restore_failed")
         self.assertTrue((self.pkg / STATE_DIR / "originals" / "chad.dll").exists())
 
+    def test_partial_backup_failure_never_overwrites_originals(self):
+        before = self.dll_contents()
+        with (self.base / "prelude.sh").open("a", encoding="utf-8", newline="\n") as prelude:
+            prelude.write(r'''
+cp() {
+    case "${@: -1}" in
+        "$PKG/.xbgtasix-deploy/originals/.tmp.chad.dll")
+            printf 'partial backup\n' > "${@: -1}"
+            return 1 ;;
+    esac
+    builtin command cp "$@"
+}
+''')
+        r = self.run_launcher("run_game.sh")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.dll_contents(), before)
+        self.assertFalse((self.base / "control" / "runner").exists())
+        self.assert_clean()
+
+    def test_corrupted_backup_cannot_overwrite_existing_shim(self):
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        backup = self.pkg / STATE_DIR / "originals" / "xmem.dll"
+        backup.write_bytes(b"corrupted backup")
+        current = (self.pkg / "xmem.dll").read_bytes()
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual((self.pkg / "xmem.dll").read_bytes(), current)
+        self.assertEqual(backup.read_bytes(), b"corrupted backup")
+        self.assertEqual(self.state_json()["state"], "restore_failed")
+
+    def test_force_deploy_preserves_failed_recovery_plan(self):
+        before = self.dll_contents()
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        backup = self.pkg / STATE_DIR / "originals" / "xmem.dll"
+        saved = backup.read_bytes()
+        backup.write_bytes(b"corrupted backup")
+        current = (self.pkg / "xmem.dll").read_bytes()
+        entries = self.state_json()["entries"]
+
+        r = self.deploy("--force", "--owner-pid", "909091")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.state_json()["state"], "restore_failed")
+        self.assertEqual(self.state_json()["entries"], entries)
+        self.assertEqual(backup.read_bytes(), b"corrupted backup")
+        self.assertEqual((self.pkg / "xmem.dll").read_bytes(), current)
+        self.assertEqual((self.pkg / STATE_DIR / "originals" / "chad.dll").read_bytes(),
+                         before["chad.dll"])
+
+        backup.write_bytes(saved)
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dll_contents(), before)
+        self.assert_clean()
+
+    def test_deploy_stops_when_previous_recovery_cleanup_fails(self):
+        before = self.dll_contents()
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        entries = self.state_json()["entries"]
+        prelude = self.base / "prelude.sh"
+        original_prelude = prelude.read_bytes()
+        with prelude.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(r'''
+rm() {
+    case "${@: -1}" in
+        "$PKG/.xbgtasix-deploy") return 1 ;;
+    esac
+    builtin command rm "$@"
+}
+''')
+        r = self.deploy("--force", "--owner-pid", "909091")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.state_json()["state"], "restoring")
+        self.assertEqual(self.state_json()["entries"], entries)
+        self.assertEqual(self.dll_contents(), before)
+        self.assertEqual((self.pkg / STATE_DIR / "originals" / "xmem.dll").read_bytes(),
+                         before["xmem.dll"])
+
+        prelude.write_bytes(original_prelude)
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dll_contents(), before)
+        self.assert_clean()
+
+    def test_corrupted_backup_cannot_overwrite_already_restored_original(self):
+        before = self.dll_contents()
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        (self.pkg / "xmem.dll").write_bytes(before["xmem.dll"])
+        (self.pkg / STATE_DIR / "originals" / "xmem.dll").write_bytes(b"corrupted backup")
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dll_contents(), before)
+        self.assert_clean()
+
+    def test_corrupted_staged_restore_never_replaces_current_file(self):
+        r = self.deploy("--owner-pid", "909090")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        backup = self.pkg / STATE_DIR / "originals" / "xmem.dll"
+        saved = backup.read_bytes()
+        current = (self.pkg / "xmem.dll").read_bytes()
+        with (self.base / "prelude.sh").open("a", encoding="utf-8", newline="\n") as prelude:
+            prelude.write(r'''
+cp() {
+    case "${@: -1}" in
+        "$PKG/.xbgtasix-deploy/.tmp.xmem.dll")
+            printf 'corrupted staged copy\n' > "${@: -1}"
+            return 0 ;;
+    esac
+    builtin command cp "$@"
+}
+''')
+        r = self.deploy_sh("restore", "--package", str(self.pkg))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual((self.pkg / "xmem.dll").read_bytes(), current)
+        self.assertEqual(backup.read_bytes(), saved)
+        self.assertEqual(self.state_json()["state"], "restore_failed")
+        self.assertFalse((self.pkg / STATE_DIR / ".tmp.xmem.dll").exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
+    def test_game_launcher_rejects_symlink_to_regular_file(self):
+        external = self.base / "external.dll"
+        external.write_bytes(b"unrelated original")
+        target = self.pkg / "xmem.dll"
+        target.unlink()
+        target.symlink_to(external)
+        before = self.dll_contents()
+        r = self.run_launcher("run_game.sh")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(self.dll_contents(), before)
+        self.assertEqual(external.read_bytes(), b"unrelated original")
+        self.assertFalse((self.base / "control" / "runner").exists())
+        self.assert_clean()
+
     # ---- ⑧ 包锁 ----------------------------------------------------------
     def test_stale_lock_is_cleared(self):
         lock = self.pkg / LOCK_DIR
