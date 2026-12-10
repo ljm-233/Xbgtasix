@@ -196,8 +196,8 @@ ONLY=xapu ./tools/build_linux_cross.sh
 ./tools/verify_audio.sh
 ```
 
-Windows 的槽 86 Xbox 着色器翻译可链接本地 VIctory 源码中的
-`victory-shader`。在 MinGW 的编译器和 `dlltool` 已加入 `PATH` 的
+Windows 的 Xbox 着色器翻译可链接本地 VIctory 的 `victory-shader` 或 Larp 的
+`larp-shader`。在 MinGW 的编译器和 `dlltool` 已加入 `PATH` 的
 环境中运行下面两条命令。把第一条命令输出的静态库路径用于构建。
 
 ```bash
@@ -262,7 +262,10 @@ python3 tools/bench.py envdiff <run1> <run2>   # 忽略 volatile 键后应为 ID
 | `XBGTASIX_VEH` | 开 ★ | 异常钩子：CLZERO/monitor-wait 仿真、空调用处理 |
 | `XBGTASIX_PATCH_ASSERT=<RVA,...>` | 无 ★ | 把指定 RVA 的 `int3` 打回 `nop` |
 | `XBGTASIX_PSO62_RET=<hr>` | ptr ★ | 槽 62 成功时返回 S_OK 而非 PSO 指针 |
-| `XBGTASIX_PSO_SKIP_GRAPHICS` | 开 ★ | 图形字节码不进 compute PSO（旧防线） |
+| `XBGTASIX_PSO_SKIP_GRAPHICS` | 开 ★ | 保留旧的签名标记检测和 PSO 复用 |
+| `XBGTASIX_PSO62_STRICT=1` | 关 ★ | 按程序头验证 compute 阶段，每次提交自身字节码，停用旧 PSO 复用 |
+| `XBGTASIX_PSO62_TRANSLATE_DXBC` | 无 ★ | 翻译桥实验，按 DXBC 头内 32 个十六进制字符的摘要选择 compute shader，支持直接分发、raw 根 UAV 和根常量 |
+| `XBGTASIX_LARP_TABLES=1` | 关 ★ | Larp 描述符表实验，支持固定表项中的内联常量缓冲区 |
 | `XBGTASIX_PATH_REWRITE` / `NO_PATH_REWRITE` | 开 ★ | `G:\…` → 真实目录（不依赖 Wine 盘符） |
 | `XBGTASIX_PLATFORM` / `ADAPTER` | 自动 | 钉死主机类型 / 选择 Vulkan 适配器 |
 | `XBGTASIX_DUMP_SLOTS` / `SLOTPROBE` | 关 | 打印槽位表 / 每槽首次调用记一行 |

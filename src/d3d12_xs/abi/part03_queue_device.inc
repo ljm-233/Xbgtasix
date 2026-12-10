@@ -392,7 +392,7 @@ inline HRESULT WINAPI create_command_list_x(DeviceProxy* self, const void* desc,
     // buffer chaining. It uses slot 139 to reset those lists after Close.
     constexpr UINT enable_ib_chaining = 0x4;
     const bool xbox_abi = xbox_list || (args.unknown_04 & enable_ib_chaining);
-    *out = wrap_command_list(static_cast<ID3D12GraphicsCommandList*>(pc_list), xbox_abi, self);
+    *out = wrap_command_list(static_cast<ID3D12GraphicsCommandList*>(pc_list), xbox_abi, self, allocator);
     return *out ? hr : E_OUTOFMEMORY;
 }
 
@@ -703,15 +703,27 @@ inline UINT WINAPI get_node_count_x(DeviceProxy* self) {
     return static_cast<ID3D12Device*>(self->pc)->GetNodeCount();
 }
 
+inline void log_rejected_descriptor_copy(const char* side, D3D12_CPU_DESCRIPTOR_HANDLE start, UINT count) {
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        xbgtasix::logf("[d3d12_xs] descriptor copy rejected: %s start=%p count=%u",
+                       side, reinterpret_cast<void*>(start.ptr), count);
+    }
+}
+
 inline void WINAPI copy_descriptors_simple_x(DeviceProxy* self, UINT count,
                                              D3D12_CPU_DESCRIPTOR_HANDLE dst,
                                              D3D12_CPU_DESCRIPTOR_HANDLE src,
                                              UINT heap_type) {
     // 参数顺序取自调用点 0x4ECC87E（edx=1, r8=目标, r9=源, stack=类型）；
     // 桌面签名是 CopyDescriptorsSimple(count, dst, src, type)。
-    const auto d = translate_cpu(dst);
-    const auto s = translate_cpu(src);
-    if (!d.ptr || !s.ptr || !count) return;
+    if (!count) return;
+    const auto d = translate_cpu(dst, count);
+    const auto s = translate_cpu(src, count);
+    if (!d.ptr || !s.ptr) {
+        log_rejected_descriptor_copy(!d.ptr ? "destination" : "source", !d.ptr ? dst : src, count);
+        return;
+    }
     static int seen = 0;
     if (seen++ < 8) {
         xbgtasix::logf("[d3d12_xs] 槽24 CopyDescriptorsSimple count=%u dst=%p->%p src=%p->%p type=%u",
@@ -732,13 +744,21 @@ inline void WINAPI copy_descriptor_ranges_x(DeviceProxy* self,
         destinations.reserve(dst_count);
         sources.reserve(src_count);
         for (UINT i = 0; i < dst_count; ++i) {
-            const auto mapped = translate_cpu(dst[i]);
-            if (!mapped.ptr && (!dst_sizes || dst_sizes[i])) return;
+            const UINT count = dst_sizes ? dst_sizes[i] : 1;
+            const auto mapped = translate_cpu(dst[i], count);
+            if (count && !mapped.ptr) {
+                log_rejected_descriptor_copy("destination", dst[i], count);
+                return;
+            }
             destinations.push_back(mapped);
         }
         for (UINT i = 0; i < src_count; ++i) {
-            const auto mapped = translate_cpu(src[i]);
-            if (!mapped.ptr && (!src_sizes || src_sizes[i])) return;
+            const UINT count = src_sizes ? src_sizes[i] : 1;
+            const auto mapped = translate_cpu(src[i], count);
+            if (count && !mapped.ptr) {
+                log_rejected_descriptor_copy("source", src[i], count);
+                return;
+            }
             sources.push_back(mapped);
         }
         static_cast<ID3D12Device*>(self->pc)->CopyDescriptors(
@@ -1570,42 +1590,46 @@ inline std::uintptr_t WINAPI create_compute_pso_x(DeviceProxy* self, UINT64 a = 
         }
     }
 
-    // 实测（shaders_dump 落盘分析）：第 29 个被送进 compute PSO 的字节码里带 ISG1/OSG1
-    // —— 那是**图形管线**的输入/输出签名段，不是 compute shader。
-    // 把它交给 vkCreateComputePipelines 会让 vkd3d 在 Vulkan 层致命失败、直接 exit(3)。
-    // 这里做检测：带 ISG1/OSG1 的当成"不是 compute"，直接复用上一个成功 PSO，
-    // 让初始化继续（XBGTASIX_PSO_SKIP_GRAPHICS=1 才启用）。
-    if (bytecode && desc) {
-        char gb[8] = {0};
-        // 默认开启：这三条 shader 本来就是图形管线字节码（带 ISG1/OSG1），
-        // 交给 vkCreateComputePipelines 必然让 Vulkan 致命失败、vkd3d 直接 exit(3)——
-        // 这就是"短跑 2648 行"的根因。要关掉做对照：XBGTASIX_PSO_SKIP_GRAPHICS=0
-        static const bool skip_graphics = []() {
-            char b[8] = {0};
-            if (GetEnvironmentVariableA("XBGTASIX_PSO_SKIP_GRAPHICS", b, sizeof(b)) > 0 &&
-                b[0] == '0') {
-                return false;
+    const auto code = std::span{static_cast<const std::byte*>(bytecode), desc->CS.BytecodeLength};
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    static const auto translate_digest = [] {
+        std::array<char, 33> value{};
+        if (GetEnvironmentVariableA("XBGTASIX_PSO62_TRANSLATE_DXBC", value.data(), value.size()) != 32)
+            value.fill(0);
+        return value;
+    }();
+    const bool translate_pso = translate_digest[0] &&
+        detail::shader_digest_matches(code, {translate_digest.data(), translate_digest.size() - 1});
+#else
+    constexpr bool translate_pso = false;
+#endif
+    if (cfg::get().pso62_strict) {
+        const auto kind = detail::shader_program_kind(code);
+        const int stage = kind ? static_cast<int>(*kind) : -1;
+        if (seq <= 64) {
+            xbgtasix::logf("[d3d12_xs] slot 62 strict PSO #%d program_kind=%d bytes=%zu", seq,
+                           stage, code.size());
+        }
+        if (kind != detail::compute_shader_kind) {
+            xbgtasix::logf("[d3d12_xs] slot 62 rejected non-compute or malformed program kind=%d",
+                           stage);
+            return static_cast<std::uintptr_t>(E_INVALIDARG);
+        }
+    } else if (!translate_pso && cfg::get().pso_skip_graphics) {
+        // Compatibility fallback for drivers that exit during PSO creation.
+        const auto container = std::string_view(reinterpret_cast<const char*>(code.data()), code.size());
+        if ((container.find("ISG1") != container.npos || container.find("OSG1") != container.npos) &&
+            g_last_good_compute_pso) {
+            static std::atomic<unsigned> skipped{0};
+            if (skipped.fetch_add(1, std::memory_order_relaxed) < 8) {
+                const auto kind = detail::shader_program_kind(code);
+                xbgtasix::logf("[d3d12_xs] slot 62 legacy PSO #%d program_kind=%d reused=%p", seq,
+                               kind ? static_cast<int>(*kind) : -1,
+                               static_cast<void*>(g_last_good_compute_pso));
             }
-            return true;
-        }();
-        if (skip_graphics) {
-            const auto n = static_cast<std::size_t>(desc->CS.BytecodeLength);
-            bool has_sig = false;
-            for (std::size_t i = 0; i + 4 <= n && !has_sig; ++i) {
-                const auto* q = static_cast<const unsigned char*>(bytecode) + i;
-                has_sig = (q[0] == 'I' && q[1] == 'S' && q[2] == 'G' && q[3] == '1') ||
-                          (q[0] == 'O' && q[1] == 'S' && q[2] == 'G' && q[3] == '1');
-            }
-            if (has_sig && g_last_good_compute_pso) {
-                static int skipped = 0;
-                if (skipped++ < 8) {
-                    xbgtasix::logf("[d3d12_xs] 槽62 #%d 带 ISG1/OSG1（图形 shader）-> 复用上一个 PSO %p",
-                                   seq, static_cast<void*>(g_last_good_compute_pso));
-                }
-                g_last_good_compute_pso->AddRef();
-                if (e) *reinterpret_cast<void**>(e) = g_last_good_compute_pso;
-                return S_OK;
-            }
+            g_last_good_compute_pso->AddRef();
+            if (e) *reinterpret_cast<void**>(e) = g_last_good_compute_pso;
+            return S_OK;
         }
     }
 
@@ -1616,8 +1640,14 @@ inline std::uintptr_t WINAPI create_compute_pso_x(DeviceProxy* self, UINT64 a = 
         D3D12_COMPUTE_PIPELINE_STATE_DESC pc = *desc;
         if (bytecode && bytecode != desc->CS.pShaderBytecode) pc.CS.pShaderBytecode = bytecode;
         hr = catch_deep("槽62 CreateComputePipelineState", [&] {
-            return static_cast<ID3D12Device*>(self->pc)->CreateComputePipelineState(
-                &pc, *riid, reinterpret_cast<void**>(&pso));
+            auto* device = static_cast<ID3D12Device*>(self->pc);
+#if defined(XBGTASIX_SHADER_BRIDGE)
+            if (translate_pso) {
+                xbgtasix::logf("[d3d12_xs] slot 62 translating PSO #%d DXBC=%s", seq, translate_digest.data());
+                return detail::create_translated_compute_pipeline(device, self->stream_roots, pc, *riid, &pso);
+            }
+#endif
+            return device->CreateComputePipelineState(&pc, *riid, reinterpret_cast<void**>(&pso));
         });
     }
     // 前 12 次全打；**之后只要失败就打**（失败是游戏走错误分支/抛异常的直接原因）
@@ -1678,7 +1708,7 @@ inline std::uintptr_t WINAPI create_compute_pso_x(DeviceProxy* self, UINT64 a = 
             auto* slot = reinterpret_cast<void**>(e);
             // 允许覆盖：签名已确证 e 是 ppPSO，同一个输出槽会被多次复用，
             // 之前要求"当前为空"才写，导致第 2 次以后拿到旧对象/空对象。
-            if (pso) g_last_good_compute_pso = pso;
+            if (!translate_pso) g_last_good_compute_pso = pso;
             if (readable(slot, sizeof(void*))) {
                 void* before = *slot;
                 // 包一层 16 槽主机代理：桌面的 ID3D12PipelineState 只有 9 项 vtable，

@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 use victory_shader::dxbc::{Container, FourCC};
 use victory_shader::emit::{self, HostShader};
 use victory_shader::native::{HwStage, RootType};
+#[cfg(feature = "larp")]
+use victory_shader::native::ResourceType;
 
 const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
@@ -25,6 +27,13 @@ struct RootWord {
     slot: u32,
     kind: u32,
     dword: u32,
+}
+
+#[repr(C)]
+struct TableView {
+    slot: u32,
+    byte_offset: u32,
+    constant_bytes: u32,
 }
 
 #[repr(C)]
@@ -54,16 +63,55 @@ pub struct ShaderView {
     uavs: *const u8,
     uav_count: usize,
     user_dwords: u32,
+    table_status: u32,
+    table_views: *const TableView,
+    table_view_count: usize,
 }
 
 struct Translation {
     shader: HostShader,
     words: Vec<RootWord>,
     samplers: Vec<Sampler>,
+    table_views: Vec<TableView>,
+    table_status: u32,
+}
+
+#[cfg(feature = "larp")]
+fn fixed_table_views(shader: &HostShader, code: &[u8]) -> (Vec<TableView>, u32) {
+    if !shader.root_srvs.contains(&emit::SLOT_TABLES) { return (Vec::new(), 0); }
+    let unsupported = u32::from(!shader.root_indexed_views.is_empty())
+        | (u32::from(!shader.half_views.is_empty()) << 1)
+        | (u32::from(shader.constant_reads.iter().any(|&(_, _, _, computed)| computed != 0)) << 2)
+        | (u32::from(shader.slot_views.iter().any(|&(_, entry)| entry == emit::EVERY_ENTRY)) << 3);
+    let Some(program) = Container::parse(code).ok()
+        .and_then(|c| c.part(FourCC::DXIL).and_then(|p| victory_shader::native_programs(p.data).ok()))
+        .and_then(|programs| programs.into_iter().find(|p| p.stage == shader.stage)) else {
+        return (Vec::new(), unsupported | 16);
+    };
+    let entries = program.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler)
+        .map(|u| {
+            let constant_bytes = match u.kind {
+                ResourceType::Srv if u.dwords == 8 => 0,
+                ResourceType::Cbv if u.dwords == 4 && u.stride == 0 => {
+                    shader.constant_reads.iter()
+                        .find(|&&(slot, offset, _, _)| slot == u.slot && offset == u.table_offset_dwords)
+                        .map(|&(_, _, span, _)| span).filter(|&span| span != 0)?
+                }
+                _ => return None,
+            };
+            Some(TableView { slot: u.slot.into(), byte_offset: u.table_offset_dwords.checked_mul(4)?,
+                             constant_bytes })
+        })
+        .collect::<Option<Vec<_>>>();
+    match entries {
+        Some(views) if unsupported == 0 && !views.is_empty() => (views, 0),
+        Some(views) => (Vec::new(), unsupported | if views.is_empty() { 64 } else { 0 }),
+        None => (Vec::new(), unsupported | 32),
+    }
 }
 
 impl Translation {
-    fn new(shader: HostShader) -> Self {
+    fn new(shader: HostShader, _code: &[u8]) -> Self {
         let words = shader.user_data.iter().map(|word| RootWord {
             index: word.index,
             slot: u32::from(word.slot),
@@ -79,16 +127,26 @@ impl Translation {
             dword: word.dword,
         }).collect();
         let samplers = shader.static_samplers.iter().map(|s| Sampler {
+            #[cfg(not(feature = "larp"))]
             filter: s.filter_for_host(false),
+            #[cfg(feature = "larp")]
+            filter: s.filter,
             address: s.address,
+            #[cfg(not(feature = "larp"))]
             bias: s.mip_lod_bias_for_host(),
+            #[cfg(feature = "larp")]
+            bias: s.mip_lod_bias,
             anisotropy: s.max_anisotropy,
             comparison: s.comparison,
             border: s.border,
             min_lod: s.min_lod,
             max_lod: s.max_lod,
         }).collect();
-        Self { shader, words, samplers }
+        #[cfg(feature = "larp")]
+        let (table_views, table_status) = fixed_table_views(&shader, _code);
+        #[cfg(not(feature = "larp"))]
+        let (table_views, table_status) = (Vec::new(), 0);
+        Self { shader, words, samplers, table_views, table_status }
     }
 
     fn view(&self) -> ShaderView {
@@ -107,6 +165,9 @@ impl Translation {
             uavs: s.root_uavs.as_ptr(),
             uav_count: s.root_uavs.len(),
             user_dwords: s.user_data_dwords(),
+            table_status: self.table_status,
+            table_views: self.table_views.as_ptr(),
+            table_view_count: self.table_views.len(),
         }
     }
 }
@@ -125,7 +186,7 @@ static RECTANGLES: OnceLock<Mutex<Rectangles>> = OnceLock::new();
 
 fn translate(code: &[u8], stage: HwStage) -> Cached {
     if let Ok(container) = Container::parse(code) {
-        let xbox_part = container.part(FourCC::ACCC).is_some();
+        let xbox_part = container.part(FourCC(*b"ACCC")).is_some();
         let pc_dxil = container.part(FourCC::DXIL).is_some_and(|part| {
             part.data.windows(4).any(|word| word == b"BC\xc0\xde")
                 && !victory_shader::native_programs(part.data).is_ok_and(|p| !p.is_empty())
@@ -138,7 +199,7 @@ fn translate(code: &[u8], stage: HwStage) -> Cached {
         }
     }
     match emit::translate(code) {
-        Ok(shader) if shader.stage == stage => Cached::Translated(Box::new(Translation::new(shader))),
+        Ok(shader) if shader.stage == stage => Cached::Translated(Box::new(Translation::new(shader, code))),
         Ok(_) => Cached::Unsupported("shader does not match its pipeline stage".into()),
         Err(err) => Cached::Unsupported(err.to_string()),
     }

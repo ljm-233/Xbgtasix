@@ -22,6 +22,11 @@ struct ShaderRootWord {
     UINT index, slot, kind, dword;
 };
 
+struct ShaderTableView {
+    UINT slot, byte_offset;
+    UINT constant_bytes;
+};
+
 struct ShaderSampler {
     UINT filter;
     UINT address[3];
@@ -44,8 +49,11 @@ struct ShaderView {
     const UINT8* uavs = nullptr;
     SIZE_T uav_count = 0;
     UINT user_dwords = 0;
+    UINT table_status = 0;
+    const ShaderTableView* table_views = nullptr;
+    SIZE_T table_view_count = 0;
 };
-static_assert(sizeof(ShaderView) == 104);
+static_assert(sizeof(ShaderView) == 120);
 
 struct RootViewBinding {
     D3D12_ROOT_PARAMETER_TYPE kind;
@@ -64,6 +72,7 @@ public:
     std::array<StageBindings, 2> stages;
     bool compute = false;
     bool rectangles = false;
+    bool root_uav_bias = false;
 
     HRESULT WINAPI QueryInterface(REFIID iid, void** out) override {
         if (!out) return E_POINTER;
@@ -257,6 +266,60 @@ inline HRESULT make_stream_root(ID3D12Device* device, StreamRootCache& cache, Pi
         return hr;
     }
     return cache.get(device, blob.Get(), binding.root);
+}
+
+// The translated program adds this byte offset to its raw UAV accesses.
+inline constexpr UINT kRootViewBias = 0x103;
+
+inline HRESULT create_translated_compute_pipeline(ID3D12Device* device, StreamRootCache& cache,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC& guest, REFIID iid, ID3D12PipelineState** out) {
+    if (iid != __uuidof(ID3D12PipelineState)) return E_NOINTERFACE;
+    Microsoft::WRL::ComPtr<PipelineBindings> binding;
+    binding.Attach(new PipelineBindings());
+    binding->compute = true;
+    binding->root_uav_bias = true;
+    auto& shader = binding->stages[0].shader;
+    char error[256]{};
+    HRESULT hr = xbgtasix_translate_shader(guest.CS.pShaderBytecode, guest.CS.BytecodeLength,
+                                           D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, &shader,
+                                           error, sizeof(error));
+    if (hr != S_OK) {
+        logf("[d3d12_xs] slot 62 shader translation hr=0x%08lx: %s", static_cast<ULONG>(hr), error);
+        return hr == S_FALSE ? E_NOTIMPL : hr;
+    }
+
+    // The experimental slot 62 path rebinds raw root UAVs and constants.
+    if (shader.srv_count || shader.cbv_count || shader.sampler_count || !shader.uav_count ||
+        shader.user_dwords > kMaxRootWords) return E_NOTIMPL;
+    UINT64 biases = 0;
+    for (SIZE_T i = 0; i < shader.word_count; ++i) {
+        const auto& word = shader.words[i];
+        if (word.slot >= kGuestRootSlots || word.index >= shader.user_dwords) return E_NOTIMPL;
+        if (word.kind == kRootViewBias && word.dword == 0) biases |= UINT64{1} << word.slot;
+        else if (word.kind != 0 || word.dword >= kMaxRootWords) return E_NOTIMPL;
+    }
+    UINT64 views = 0;
+    for (SIZE_T i = 0; i < shader.uav_count; ++i) {
+        const auto slot = shader.uavs[i];
+        if (slot >= kGuestRootSlots) return E_NOTIMPL;
+        views |= UINT64{1} << slot;
+    }
+    if (biases != views) return E_NOTIMPL;
+
+    hr = make_stream_root(device, cache, *binding.Get());
+    if (FAILED(hr)) return hr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC host = guest;
+    host.pRootSignature = binding->root.Get();
+    host.CS = {shader.code, shader.code_size};
+    host.CachedPSO = {};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    hr = device->CreateComputePipelineState(&host, IID_PPV_ARGS(&pso));
+    if (SUCCEEDED(hr)) hr = pso ? pso->SetPrivateDataInterface(kTranslatedBindings, binding.Get()) : E_FAIL;
+    logf("[d3d12_xs] slot 62 translated compute PSO hr=0x%08lx bytes=%zu uavs=%zu words=%zu pso=%p",
+         static_cast<ULONG>(hr), shader.code_size, shader.uav_count, shader.word_count,
+         static_cast<void*>(pso.Get()));
+    if (SUCCEEDED(hr)) *out = pso.Detach();
+    return hr;
 }
 
 using ReadableSpan = bool (*)(const void*, SIZE_T);

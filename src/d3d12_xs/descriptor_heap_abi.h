@@ -13,6 +13,9 @@
 
 #include "xbgtasix/trace.h"
 #include "abi/config.h"
+#if defined(XBGTASIX_SHADER_BRIDGE)
+#include "descriptor_table_scratch.h"
+#endif
 
 namespace xbgtasix::d3d12::detail {
 
@@ -53,6 +56,10 @@ struct DescriptorHeapProxy {
     SIZE_T virtual_cpu_base = 0;
     bool owned_cpu_memory = false;
     bool shader_visible = false;
+    UINT guest_count = 0;
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    std::shared_ptr<TableDescriptorSlots> table_slots;
+#endif
     mutable int logged_cpu_start = 0;   // 诊断：只记一次
 
     static bool supports(REFIID iid) {
@@ -120,6 +127,7 @@ struct DescriptorHeapProxy {
     static D3D12_DESCRIPTOR_HEAP_DESC* WINAPI get_desc(DescriptorHeapProxy* self,
                                                       D3D12_DESCRIPTOR_HEAP_DESC* out) {
         *out = self->pc->GetDesc();
+        out->NumDescriptors = self->guest_count;
         return out;
     }
 
@@ -173,19 +181,20 @@ inline void forget_descriptor_heap(SIZE_T base) {
     std::erase_if(handle_maps(), [base](const auto& entry) { return entry.virtual_base == base; });
 }
 
-inline UINT64 descriptor_offset(const DescriptorHandleMap& map, UINT64 offset) {
+inline UINT64 descriptor_offset(const DescriptorHandleMap& map, UINT64 offset, UINT count = 1) {
     const UINT64 index = offset / map.guest_increment;
     const UINT64 within = offset % map.guest_increment;
-    if (index >= map.native_count || within >= map.native_increment) return UINT64_MAX;
+    if (index >= map.native_count || count > map.native_count - index ||
+        within >= map.native_increment) return UINT64_MAX;
     return index * map.native_increment + within;
 }
 
-inline D3D12_CPU_DESCRIPTOR_HANDLE translate_cpu(D3D12_CPU_DESCRIPTOR_HANDLE h) {
+inline D3D12_CPU_DESCRIPTOR_HANDLE translate_cpu(D3D12_CPU_DESCRIPTOR_HANDLE h, UINT count = 1) {
     if (!h.ptr) return h;
     std::lock_guard lock(descriptor_maps_mutex());
     for (const auto& map : handle_maps()) {
         if (h.ptr >= map.virtual_base && h.ptr - map.virtual_base < map.virtual_size) {
-            const auto offset = descriptor_offset(map, h.ptr - map.virtual_base);
+            const auto offset = descriptor_offset(map, h.ptr - map.virtual_base, count);
             return {offset == UINT64_MAX ? 0 : map.real_base + offset};
         }
     }
@@ -252,6 +261,14 @@ inline HRESULT create_descriptor_heap_proxy(ID3D12Device* pc, IUnknown* xbox_dev
 
     D3D12_DESCRIPTOR_HEAP_DESC adjusted = *desc;
     adjusted.NumDescriptors = clamp_descriptor_count(pc, desc);
+    const UINT title_count = adjusted.NumDescriptors;
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    constexpr UINT max_views = D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
+    const bool with_table = cfg::get().larp_tables && desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+        title_count <= max_views - TableDescriptorSlots::capacity;
+    if (with_table) adjusted.NumDescriptors += TableDescriptorSlots::capacity;
+#endif
     const D3D12_DESCRIPTOR_HEAP_DESC* use = &adjusted;
 
     void* native = nullptr;
@@ -294,7 +311,18 @@ inline HRESULT create_descriptor_heap_proxy(ID3D12Device* pc, IUnknown* xbox_dev
     proxy->virtual_cpu_base = virtual_base;
     proxy->owned_cpu_memory = owned_cpu_memory;
     proxy->shader_visible = visible;
+    proxy->guest_count = title_count;
     xbox_device->AddRef();
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    if (with_table) {
+        try {
+            proxy->table_slots = std::make_shared<TableDescriptorSlots>(title_count);
+        } catch (const std::bad_alloc&) {
+            DescriptorHeapProxy::release(proxy);
+            return E_OUTOFMEMORY;
+        }
+    }
+#endif
     if (virtual_base) {
         try {
             const auto native_cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
@@ -303,7 +331,7 @@ inline HRESULT create_descriptor_heap_proxy(ID3D12Device* pc, IUnknown* xbox_dev
                 std::lock_guard lock(descriptor_maps_mutex());
                 handle_maps().push_back({
                     virtual_base, guest_size, native_cpu, native_gpu,
-                    increment, guest_increment, adjusted.NumDescriptors
+                    increment, guest_increment, title_count
                 });
             }
             xbgtasix::logf("[d3d12_xs] descriptor heap guest=%p stride=%u count=%u -> native GPU=0x%llx stride=%u count=%u",
@@ -318,12 +346,16 @@ inline HRESULT create_descriptor_heap_proxy(ID3D12Device* pc, IUnknown* xbox_dev
     return hr;
 }
 
-inline ID3D12DescriptorHeap* unwrap_descriptor_heap(ID3D12DescriptorHeap* heap) {
+inline DescriptorHeapProxy* descriptor_heap_proxy(ID3D12DescriptorHeap* heap) {
     if (!heap) return nullptr;
     const DescriptorHeapVtable* vtable;
     std::memcpy(&vtable, heap, sizeof(vtable));
-    if (vtable != &descriptor_heap_vtable) return heap;
-    return reinterpret_cast<DescriptorHeapProxy*>(heap)->pc;
+    return vtable == &descriptor_heap_vtable ? reinterpret_cast<DescriptorHeapProxy*>(heap) : nullptr;
+}
+
+inline ID3D12DescriptorHeap* unwrap_descriptor_heap(ID3D12DescriptorHeap* heap) {
+    const auto* proxy = descriptor_heap_proxy(heap);
+    return proxy ? proxy->pc : heap;
 }
 
 }  // namespace xbgtasix::d3d12::detail

@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,9 @@
 #include "frame_events.h"
 #include "present_x.h"
 #include "d3d12_xs/descriptor_heap_abi.h"
+#include "d3d12_xs/descriptor_index_table.h"
+#include "d3d12_xs/descriptor_table_scratch.h"
+#include "d3d12_xs/shader_program.h"
 
 extern "C" HRESULT WINAPI D3D12XboxCreateDevice(IUnknown*, void*, REFIID, void**);
 
@@ -39,6 +43,38 @@ bool equal(const D3D12_HEAP_PROPERTIES& a, const D3D12_HEAP_PROPERTIES& b) {
            a.CreationNodeMask == b.CreationNodeMask && a.VisibleNodeMask == b.VisibleNodeMask;
 }
 
+int check_shader_program_kind() {
+    using xbgtasix::d3d12::detail::shader_digest_matches;
+    using xbgtasix::d3d12::detail::shader_program_kind;
+    const auto fourcc = [](const char (&name)[5]) {
+        std::uint32_t word;
+        std::memcpy(&word, name, sizeof(word));
+        return word;
+    };
+    std::array<std::uint32_t, 28> shader{
+        fourcc("DXBC"), 0, 0, 0, 0, 1, 112, 3, 44, 60, 76,
+        fourcc("ISG1"), 8, 0, 8,
+        fourcc("OSG1"), 8, 0, 8,
+        fourcc("DXIL"), 28, 0x50060, 7, fourcc("DXIL"), 0x100, 16, 4, 0xdec04342,
+    };
+    const auto bytes = std::as_bytes(std::span{shader});
+    shader[1] = 0xefcdab01;
+    if (!shader_digest_matches(bytes, "01ABCDEF000000000000000000000000") ||
+        shader_digest_matches(bytes, "01abcdef000000000000000000000001") ||
+        shader_digest_matches(bytes.first(16), "01abcdef000000000000000000000000"))
+        return fail("exact DXBC digest selection");
+    if (shader_program_kind(bytes) != 5) return fail("DXIL compute stage with empty signatures");
+    shader[21] = 0x60;
+    if (shader_program_kind(bytes) != 0) return fail("DXIL pixel stage");
+    shader[25] = UINT32_MAX;
+    if (shader_program_kind(bytes)) return fail("DXIL bitcode outside the executable part");
+    shader[25] = 16;
+    shader[10] = 112;
+    if (shader_program_kind(bytes)) return fail("DXBC part outside the container");
+    std::puts("[t41] DXIL stage and container bounds passed");
+    return 0;
+}
+
 int check_descriptor_stride() {
     using namespace xbgtasix::d3d12::detail;
     constexpr SIZE_T guest = 0x100000, native = 0x200000;
@@ -51,10 +87,45 @@ int check_descriptor_stride() {
                         translate_gpu(guest + 64) == gpu + 32;
     const bool bounded = translate_cpu({guest + 128}).ptr == 0 &&
                          translate_gpu(guest + 128) == 0;
+    const bool copy_bounded = translate_cpu({guest}, 2).ptr == native &&
+                              translate_cpu({guest + 64}, 1).ptr == native + 32 &&
+                              translate_cpu({guest + 64}, 2).ptr == 0;
     forget_descriptor_heap(guest);
     if (!mapped || !bounded || translate_gpu(guest + 64) != guest + 64)
         return fail("descriptor mapping must use the guest index and native capacity");
+    if (!copy_bounded)
+        return fail("descriptor copy range must fit within the native heap");
     std::puts("[t41] descriptor mapping passed for 64-byte guest and 32-byte native stride");
+    std::puts("[t41] descriptor copy range passed at the native heap boundary");
+    UINT table_word = 0;
+    if (!descriptor_table_word(gpu, 4, 32, 64, gpu + 32, 64, table_word) || table_word != 64 ||
+        descriptor_table_word(gpu, 4, 32, 64, gpu + 32, 32, table_word) ||
+        descriptor_table_word(gpu, 4, 32, 64, gpu + 96, 64, table_word))
+        return fail("table index must preserve the guest stride and native capacity");
+    std::puts("[t41] descriptor index table bounds and guest stride passed");
+    return 0;
+}
+
+int check_table_constants() {
+    using namespace xbgtasix::d3d12::detail;
+    alignas(16) const std::array<std::byte, 480> data{};
+    const auto address = reinterpret_cast<UINT64>(data.data());
+    UINT64 record[]{address | 0x0010000000000000ull, 0x0002403c0000001eull};
+    const auto handle = reinterpret_cast<UINT64>(record);
+    UINT64 decoded = 0;
+    UINT size = 0;
+    if (!read_table_cbv(handle, 416, decoded, size) || decoded != address || size != data.size() ||
+        read_table_cbv(handle, 481, decoded, size)) return fail("inline table CBV address and extent");
+    record[1] ^= UINT64{1} << 32;
+    if (read_table_cbv(handle, 416, decoded, size) || read_table_cbv(0, 416, decoded, size))
+        return fail("reject invalid table CBV records");
+    TableDescriptorSlots slots(802816);
+    const UINT first = slots.acquire();
+    const UINT second = slots.acquire();
+    if (first != 802816 || second != first + 1) return fail("reserve shader scratch past title slots");
+    slots.release(first);
+    if (slots.acquire() != first) return fail("reuse a released shader scratch slot");
+    std::puts("[t41] inline table CBV bounds and reserved descriptor reuse passed");
     return 0;
 }
 
@@ -217,7 +288,9 @@ int check_desktop_list(ID3D12Device* device, ID3D12CommandQueue* queue,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const int shader = check_shader_program_kind()) return shader;
     if (const int stride = check_descriptor_stride()) return stride;
+    if (const int constants = check_table_constants()) return constants;
     const bool hardware = argc == 2 && std::strcmp(argv[1], "--hardware") == 0;
     if (argc != 1 && !hardware) return fail("usage: t41_d3d12_device_abi [--hardware]");
     void* raw = nullptr;
