@@ -140,6 +140,7 @@ struct ListRootValue {
     enum class Kind { Unset, Constants, Table, Cbv, Srv, Uav };
     Kind kind = Kind::Unset;
     UINT64 handle = 0;
+    UINT64 guest_handle = 0;
     UINT64 valid_words = 0;
     std::array<UINT, detail::kMaxRootWords> words{};
 };
@@ -154,6 +155,11 @@ struct ListStreamState {
     struct Heap {
         UINT64 start = 0;
         UINT count = 0, stride = 0;
+        UINT guest_stride = 0;
+        ID3D12DescriptorHeap* native = nullptr;
+        D3D12_GPU_VIRTUAL_ADDRESS index_table = 0;
+        UINT64 guest_start = 0;
+        std::shared_ptr<TableDescriptorSlots> table_slots;
     };
     std::array<Heap, 2> heaps{};  // CBV/SRV/UAV and sampler, in D3D12 heap type order.
     std::array<ListRootState, 2> roots{};
@@ -181,6 +187,7 @@ struct CommandListProxy {
     DeviceProxy* owner = nullptr;
 #if defined(XBGTASIX_SHADER_BRIDGE)
     ListStreamState stream{};
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
     diag::SampleTarget bound_target{};
     std::unique_ptr<ListRenderSample> render_sample{};
 #endif
@@ -252,6 +259,7 @@ inline HRESULT WINAPI list_reset(CommandListProxy* self, ID3D12CommandAllocator*
 #if defined(XBGTASIX_SHADER_BRIDGE)
     if (SUCCEEDED(hr)) {
         self->stream = {};
+        self->allocator = allocator;
         self->stream.binding = detail::pipeline_bindings(initial_pso);
         self->bound_target = {};
         self->render_sample.reset();
@@ -271,11 +279,19 @@ inline void WINAPI list_set_descriptor_heaps(CommandListProxy* self, UINT count,
                                               ID3D12DescriptorHeap* const* heaps) {
     // D3D12 can bind at most one heap of each shader-visible heap type.
     std::array<ID3D12DescriptorHeap*, 2> native{};
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    std::array<const DescriptorHeapProxy*, 2> proxies{};
+#endif
     if (count > native.size() || (count != 0 && !heaps)) return;
     UINT bound_count = 0;
     for (UINT i = 0; i < count; ++i) {
         // The Xbox caller may supply a null entry for an absent heap.
-        if (heaps[i]) native[bound_count++] = unwrap_descriptor_heap(heaps[i]);
+        if (!heaps[i]) continue;
+        native[bound_count] = unwrap_descriptor_heap(heaps[i]);
+#if defined(XBGTASIX_SHADER_BRIDGE)
+        proxies[bound_count] = descriptor_heap_proxy(heaps[i]);
+#endif
+        ++bound_count;
     }
     self->pc->SetDescriptorHeaps(bound_count, native.data());
 #if defined(XBGTASIX_SHADER_BRIDGE)
@@ -285,9 +301,13 @@ inline void WINAPI list_set_descriptor_heaps(CommandListProxy* self, UINT count,
         for (UINT i = 0; i < bound_count; ++i) {
             const auto desc = native[i]->GetDesc();
             if (desc.Type > D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) continue;
+            const UINT stride = pc->GetDescriptorHandleIncrementSize(desc.Type);
+            const auto* proxy = proxies[i];
             self->stream.heaps[desc.Type] = {
-                native[i]->GetGPUDescriptorHandleForHeapStart().ptr, desc.NumDescriptors,
-                pc->GetDescriptorHandleIncrementSize(desc.Type)
+                native[i]->GetGPUDescriptorHandleForHeapStart().ptr,
+                proxy ? proxy->guest_count : desc.NumDescriptors, stride,
+                proxy ? guest_descriptor_increment(pc, desc.Type) : stride, native[i], 0,
+                proxy ? proxy->virtual_cpu_base : 0, proxy ? proxy->table_slots : nullptr
             };
         }
     }
@@ -622,6 +642,7 @@ inline Slot command_list_slot(std::size_t n, bool xbox) {
     if (xbox && n == 51) return reinterpret_cast<Slot>(&list_clear_dsv);
     if (xbox && n == 53) return reinterpret_cast<Slot>(&list_clear_uav_uint);
     if (xbox && n == 54) return reinterpret_cast<Slot>(&list_clear_uav_float);
+    if (xbox && n == 61) return reinterpret_cast<Slot>(&list_execute_indirect_stream);
 #endif
     if (xbox && n == 44) return reinterpret_cast<Slot>(&list_set_graphics_root_srv);
     if (n == (xbox ? 32 : 28)) return reinterpret_cast<Slot>(&list_set_descriptor_heaps);
@@ -679,10 +700,15 @@ inline const std::array<Slot, kCommandListSlots>& command_list_vtable(bool xbox 
 }
 
 inline void* wrap_command_list(ID3D12GraphicsCommandList* owned_pc_ref, bool xbox = true,
-                               DeviceProxy* owner = nullptr) {
+                               DeviceProxy* owner = nullptr, ID3D12CommandAllocator* allocator = nullptr) {
     auto* proxy = new (std::nothrow) CommandListProxy{{command_list_vtable(xbox).data()}, owned_pc_ref};
     if (proxy) {
         proxy->owner = owner;
+#if defined(XBGTASIX_SHADER_BRIDGE)
+        proxy->allocator = allocator;
+#else
+        (void)allocator;
+#endif
         if (owner) add_ref(owner);
         diag::label_gpu_object(owned_pc_ref, L"game list");
     } else {

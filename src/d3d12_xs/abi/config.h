@@ -48,10 +48,12 @@ struct Config {
     bool wrap_alloc = env_on("XBGTASIX_WRAP_ALLOC", false);       // 命令分配器代理（实测会早退）
 
     // ---- 行为实验类（默认值必须与重构前一致）----
-    bool pso_skip_graphics = env_on_unless_zero("XBGTASIX_PSO_SKIP_GRAPHICS");   // 图形字节码不进 compute PSO
+    bool pso_skip_graphics = env_on_unless_zero("XBGTASIX_PSO_SKIP_GRAPHICS");   // 旧的签名标记检测和 PSO 复用
+    bool pso62_strict = env_on("XBGTASIX_PSO62_STRICT", false);          // 仅用各自的 compute 字节码创建 PSO
     bool cbv17 = env_on("XBGTASIX_CBV17", true);                           // 设备槽 17 = CBV
     bool pso86 = env_on("XBGTASIX_PSO86", true);                           // 槽 86 Xbox 管线翻译
 #if defined(XBGTASIX_SHADER_BRIDGE)
+    bool larp_tables = env_on("XBGTASIX_LARP_TABLES", false);
     bool view_stride64 = env_on("XBGTASIX_VIEW_STRIDE64", true);          // 视图堆使用 64 B 标题步进
 #else
     bool view_stride64 = env_on("XBGTASIX_VIEW_STRIDE64", false);

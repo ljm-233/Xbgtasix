@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <cstring>
 #include <new>
+#if defined(XBGTASIX_SHADER_BRIDGE)
+#include "descriptor_table_scratch.h"
+#endif
 
 namespace xbgtasix::d3d12::detail {
 
@@ -30,6 +33,9 @@ struct CommandAllocatorProxy {
     ID3D12CommandAllocator* native;
     IUnknown* owner;
     std::atomic<ULONG> refs{1};
+#if defined(XBGTASIX_SHADER_BRIDGE)
+    TableScratch table_scratch;
+#endif
 
     static bool supports(REFIID iid) {
         return iid == __uuidof(IUnknown) || iid == __uuidof(ID3D12Object) ||
@@ -70,7 +76,13 @@ struct CommandAllocatorProxy {
     static HRESULT WINAPI get_device(CommandAllocatorProxy* self, REFIID iid, void** out) {
         return self->owner->QueryInterface(iid, out);
     }
-    static HRESULT WINAPI reset(CommandAllocatorProxy* self) { return self->native->Reset(); }
+    static HRESULT WINAPI reset(CommandAllocatorProxy* self) {
+        const HRESULT hr = self->native->Reset();
+#if defined(XBGTASIX_SHADER_BRIDGE)
+        if (SUCCEEDED(hr)) self->table_scratch.reset();
+#endif
+        return hr;
+    }
 
     // Native recording uses the desktop driver's command memory. The Xbox
     // callback supplies memory only when the console's own allocator asks.
@@ -85,11 +97,15 @@ inline constexpr CommandAllocatorVtable kCommandAllocatorVtable{
     CommandAllocatorProxy::set_allocation_callback,
 };
 
-inline ID3D12CommandAllocator* unwrap_command_allocator(ID3D12CommandAllocator* allocator) {
+inline CommandAllocatorProxy* command_allocator_proxy(ID3D12CommandAllocator* allocator) {
     const CommandAllocatorVtable* vtable = nullptr;
     if (allocator) std::memcpy(&vtable, allocator, sizeof(vtable));
-    return vtable == &kCommandAllocatorVtable
-        ? reinterpret_cast<CommandAllocatorProxy*>(allocator)->native : allocator;
+    return vtable == &kCommandAllocatorVtable ? reinterpret_cast<CommandAllocatorProxy*>(allocator) : nullptr;
+}
+
+inline ID3D12CommandAllocator* unwrap_command_allocator(ID3D12CommandAllocator* allocator) {
+    const auto* proxy = command_allocator_proxy(allocator);
+    return proxy ? proxy->native : allocator;
 }
 
 }  // namespace xbgtasix::d3d12::detail

@@ -75,6 +75,7 @@ inline void list_stream_root_table(CommandListProxy* self, bool compute, UINT in
     if (index < roots.size()) {
         roots[index].kind = RootKind::Table;
         roots[index].handle = translated;
+        roots[index].guest_handle = handle.ptr;
     }
     if (translated && !translated_root_in_use(self, compute))
         set_native_root_table(self, compute, index, translated);
@@ -207,6 +208,81 @@ inline bool missing_stream_root(const char* problem, UINT slot, UINT expected, U
     return false;
 }
 
+inline D3D12_GPU_VIRTUAL_ADDRESS bind_larp_constant_tables(CommandListProxy* self,
+        const detail::ShaderView& shader, const ListRootState& root, ListStreamState::Heap& heap,
+        std::array<UINT, detail::kGuestRootSlots>& table_words, UINT64& indexed_tables) {
+    constexpr UINT record_bytes = detail::kLarpTableRecordBytes;
+    constexpr UINT max_entries = 4096;
+    if (!self->owner || !heap.table_slots || !heap.guest_start || !heap.guest_stride) return 0;
+    auto* allocator = detail::command_allocator_proxy(self->allocator.Get());
+    if (!allocator) return 0;
+    auto& scratch = allocator->table_scratch;
+    auto* device = static_cast<ID3D12Device*>(self->owner->pc);
+    std::array<UINT, detail::kGuestRootSlots> counts{};
+    for (SIZE_T n = 0; n < shader.table_view_count; ++n) {
+        const auto& view = shader.table_views[n];
+        if (view.slot >= root.slots.size() || view.byte_offset % record_bytes ||
+            view.byte_offset / record_bytes >= max_entries) return 0;
+        counts[view.slot] = std::max(counts[view.slot], view.byte_offset / record_bytes + 1);
+    }
+    UINT count = 0;
+    for (UINT slot = 0; slot < counts.size(); ++slot) {
+        if (!counts[slot]) continue;
+        if (counts[slot] > max_entries - count) return 0;
+        table_words[slot] = count * record_bytes;
+        count += counts[slot];
+        indexed_tables |= UINT64{1} << slot;
+    }
+
+    std::array<UINT, max_entries> indices{};
+    std::array<std::byte, D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16> constants;
+    for (SIZE_T n = 0; n < shader.table_view_count; ++n) {
+        const auto& view = shader.table_views[n];
+        const auto& slot = root.slots[view.slot];
+        if (slot.kind != RootKind::Table || slot.guest_handle < heap.guest_start) return 0;
+        const UINT64 available = UINT64{heap.count} * heap.guest_stride;
+        const UINT64 delta = slot.guest_handle - heap.guest_start;
+        if (delta >= available || available - delta < UINT64{view.byte_offset} + record_bytes) return 0;
+        UINT& index = indices[(table_words[view.slot] + view.byte_offset) / record_bytes];
+        if (!view.constant_bytes) {
+            const UINT64 descriptor = delta + view.byte_offset;
+            if (descriptor % heap.guest_stride) return 0;
+            index = static_cast<UINT>(descriptor / heap.guest_stride);
+            continue;
+        }
+
+        UINT64 address = 0;
+        UINT bytes = 0;
+        if (!detail::read_table_cbv(slot.guest_handle + view.byte_offset, view.constant_bytes, address, bytes))
+            return 0;
+        SIZE_T copied = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                               constants.data(), bytes, &copied) || copied != bytes) return 0;
+        ID3D12Resource* upload = nullptr;
+        UINT offset = 0;
+        if (!scratch.store(device, constants.data(), bytes, upload, offset)) return 0;
+        index = scratch.allocate(heap.table_slots, heap.native);
+        if (index == UINT_MAX) return 0;
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.FirstElement = offset / sizeof(UINT);
+        desc.Buffer.NumElements = bytes / sizeof(UINT);
+        desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        auto cpu = heap.native->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += SIZE_T{index} * heap.stride;
+        device->CreateShaderResourceView(upload, &desc, cpu);
+    }
+    ID3D12Resource* buffer = nullptr;
+    UINT offset = 0;
+    if (!scratch.store(device, indices.data(), count * sizeof(UINT), buffer, offset)) return 0;
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+        xbgtasix::logf("[d3d12_xs] slot 86 Larp table bound %u words with raw constants", count);
+    return buffer->GetGPUVirtualAddress() + offset;
+}
+
 inline bool bind_stream_root(CommandListProxy* self, bool compute) {
     const auto& binding = self->stream.binding;
     if (!binding) return true;
@@ -215,6 +291,32 @@ inline bool bind_stream_root(CommandListProxy* self, bool compute) {
     set_native_root_signature(self, compute, binding->root.Get());
     root.overridden = true;
     for (const auto& stage : binding->stages) {
+        UINT64 biased_views = 0;
+        UINT64 indexed_tables = 0;
+        std::array<UINT, detail::kGuestRootSlots> table_words{};
+        auto& heap = self->stream.heaps[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+        D3D12_GPU_VIRTUAL_ADDRESS stage_table = 0;
+        const auto* entries = stage.shader.table_views;
+        const auto entry_count = stage.shader.table_view_count;
+        if (entry_count && std::any_of(entries, entries + entry_count, [](const auto& view) {
+                return view.constant_bytes != 0;
+            })) {
+            stage_table = bind_larp_constant_tables(self, stage.shader, root, heap, table_words, indexed_tables);
+            if (!stage_table) return missing_stream_root("Larp raw constants unavailable", detail::kLarpTableSlot, 0, 0);
+        } else {
+            for (SIZE_T n = 0; n < stage.shader.table_view_count; ++n) {
+                const auto& view = stage.shader.table_views[n];
+                if (view.slot >= root.slots.size()) return false;
+                const auto& slot = root.slots[view.slot];
+                if (slot.kind != RootKind::Table ||
+                    !detail::descriptor_table_word(heap.start, heap.count, heap.stride, heap.guest_stride,
+                                                   slot.handle, view.byte_offset, table_words[view.slot])) {
+                    return missing_stream_root("Larp table entry outside mapped texture descriptors", view.slot,
+                                               view.byte_offset, heap.guest_stride, slot.handle);
+                }
+                indexed_tables |= UINT64{1} << view.slot;
+            }
+        }
         if (stage.constants != UINT_MAX) {
             std::array<UINT, detail::kMaxRootWords> values{};
             for (SIZE_T n = 0; n < stage.shader.word_count; ++n) {
@@ -230,10 +332,16 @@ inline bool bind_stream_root(CommandListProxy* self, bool compute) {
                     }
                     values[word.index] = slot.words[word.dword];
                 } else if (word.kind == 3 && slot.kind == RootKind::Table) {
-                    if (!list_table_offset(self->stream, slot.handle, values[word.index])) {
+                    if (indexed_tables & (UINT64{1} << word.slot)) {
+                        values[word.index] = table_words[word.slot];
+                    } else if (!list_table_offset(self->stream, slot.handle, values[word.index])) {
                         return missing_stream_root("root descriptor table outside bound heaps", word.slot,
                                                    word.kind, static_cast<UINT>(slot.kind), slot.handle);
                     }
+                } else if (binding->root_uav_bias && word.kind == detail::kRootViewBias &&
+                           slot.kind == RootKind::Uav && slot.handle && !(slot.handle & 3)) {
+                    values[word.index] = static_cast<UINT>(slot.handle & 15);
+                    biased_views |= UINT64{1} << word.slot;
                 } else if (word.kind == 1 && slot.handle && word.dword < 2) {
                     values[word.index] = static_cast<UINT>(slot.handle >> (32 * word.dword));
                 } else {
@@ -245,6 +353,27 @@ inline bool bind_stream_root(CommandListProxy* self, bool compute) {
                                       values.data(), 0);
         }
         for (const auto& view : stage.views) {
+            if (view.kind == D3D12_ROOT_PARAMETER_TYPE_SRV && view.guest_slot == detail::kLarpTableSlot) {
+                if (!indexed_tables || !self->owner) {
+                    return missing_stream_root("Larp table layout unavailable", view.guest_slot,
+                                               view.kind, stage.shader.table_status);
+                }
+                if (stage_table) {
+                    set_native_root_view(self, compute, RootKind::Srv, view.host_param, stage_table);
+                    continue;
+                }
+                if (!heap.index_table) {
+                    heap.index_table = detail::descriptor_index_table(static_cast<ID3D12Device*>(self->owner->pc),
+                                            heap.native, heap.count, heap.guest_stride);
+                    if (!heap.index_table) return false;
+                    static std::atomic<unsigned> logged{0};
+                    if (logged.fetch_add(1) < 8)
+                        xbgtasix::logf("[d3d12_xs] slot 86 Larp index table heap=%p count=%u guest_stride=%u",
+                                       static_cast<void*>(heap.native), heap.count, heap.guest_stride);
+                }
+                set_native_root_view(self, compute, RootKind::Srv, view.host_param, heap.index_table);
+                continue;
+            }
             if (view.guest_slot >= root.slots.size())
                 return missing_stream_root("shader needs a host-managed root view", view.guest_slot, view.kind, 0);
             const auto& slot = root.slots[view.guest_slot];
@@ -260,6 +389,7 @@ inline bool bind_stream_root(CommandListProxy* self, bool compute) {
                 return missing_stream_root("root CBV address is unaligned", view.guest_slot,
                                            static_cast<UINT>(kind), static_cast<UINT>(slot.kind), address);
             }
+            if (biased_views & (UINT64{1} << view.guest_slot)) address &= ~UINT64{15};
             set_native_root_view(self, compute, kind, view.host_param, address);
         }
     }
@@ -280,7 +410,8 @@ inline bool prepare_stream_work(CommandListProxy* self, bool compute) {
         static std::atomic<unsigned> ready_count{0}, missing_count{0};
         const unsigned n = (ready ? ready_count : missing_count).fetch_add(1) + 1;
         if (n <= 16 || (n & (n - 1)) == 0) {
-            xbgtasix::logf("[d3d12_xs] slot 86 %s bindings %s list=%p count=%u",
+            xbgtasix::logf("[d3d12_xs] slot %u %s bindings %s list=%p count=%u",
+                           self->stream.binding->root_uav_bias ? 62u : 86u,
                            compute ? "compute" : "draw", ready ? "ready" : "unavailable", self, n);
         }
     }
@@ -353,4 +484,16 @@ inline void WINAPI list_draw_indexed_stream(CommandListProxy* self, UINT indices
 
 inline void WINAPI list_dispatch_stream(CommandListProxy* self, UINT x, UINT y, UINT z) {
     if (prepare_stream_work(self, true)) self->pc->Dispatch(x, y, z);
+}
+
+inline void WINAPI list_execute_indirect_stream(CommandListProxy* self, ID3D12CommandSignature* signature,
+        UINT count, ID3D12Resource* arguments, UINT64 offset, ID3D12Resource* count_buffer, UINT64 count_offset) {
+    if (self->stream.binding && self->stream.binding->root_uav_bias) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) xbgtasix::logf("[d3d12_xs] slot 62 translated PSO requires direct dispatch");
+        return;
+    }
+    forward_list_slot<61>(self, reinterpret_cast<uintptr_t>(signature), count,
+                          reinterpret_cast<uintptr_t>(arguments), offset,
+                          reinterpret_cast<uintptr_t>(count_buffer), count_offset);
 }
